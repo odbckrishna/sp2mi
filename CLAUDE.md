@@ -30,7 +30,7 @@ DevOps repo from service principals / personal accounts to managed identity and 
   `databricks api get` with the chosen profile). `SP2MI_DBX_MODE=cli|rest`, `SP2MI_REPO_MODE=git|rest`.
 - Build agent/VM: `SP2MI_AUTH=managed_identity`. Databricks job: `SP2MI_AUTH=service_credential` + UC service credential.
 - Databricks Apps: UI + Access + reports only (no MI path from Apps to Azure DevOps yet).
-- `sp_to_mi/access.py`: required-access table and live checks (read-only).
+- `sp_to_mi/access.py`: prerequisites (REQUIREMENTS with scope + stage), read-only live checks, readiness gate used by the UI, access request export.
 
 ## Planned next steps
 1. Apply step via Databricks CLI (`databricks jobs reset --json @payloads/x.reset.json`, `databricks permissions set jobs ...`): call `/api/2.2/jobs/reset` and `/api/2.0/permissions/jobs/{id}` from `./payloads`

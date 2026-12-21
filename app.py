@@ -89,23 +89,67 @@ def capture(fn, *args):
 
 
 tab_acc, tab_inv, tab_ids, tab_conv, tab_ai = st.tabs(
-    ["0 · Access", "1 · Inventory & report", "2 · Identities (include / exclude)", "3 · Select & convert", "4 · AI review"])
+    ["0 · Prerequisites", "1 · Inventory & report", "2 · Identities (include / exclude)", "3 · Select & convert",
+     "4 · AI review"])
+
+ICON = {"ready": "✅ ready", "missing": "❌ missing", "confirm": "⚠️ confirm", "not needed": "➖ not needed"}
 
 with tab_acc:
-    st.subheader("Access you need")
-    st.dataframe(pd.DataFrame(access.REQUIREMENTS, columns=["Area", "Access", "Why", "Granted by", "Needed for"]),
-                 hide_index=True, width="stretch")
-    st.subheader("Check my access")
-    st.caption("Uses your az login and your Databricks CLI profile. Nothing is changed.")
-    mi_chk = st.text_input("Managed identity application ID (optional, to check it exists in Databricks)", type="password")
-    if st.button("Check my access"):
-        res = access.check(org, project, repo, branch, mi_chk or None)
-        icon = {True: "✅", False: "❌", None: "⚠️"}
-        st.dataframe(pd.DataFrame([(icon[ok], n, d) for n, ok, d in res], columns=["", "Check", "Detail"]),
-                     hide_index=True, width="stretch")
+    st.subheader("Prerequisites - check before you start")
+    st.caption("Pick what you are migrating. Installation, sign-ins and access are checked live with your own "
+               "az login and Databricks CLI profile. Read-only: nothing is changed.")
+    scopes = st.multiselect("What are you migrating?", list(access.SCOPES), default=list(access.SCOPES),
+                            format_func=access.SCOPES.get)
+    c1, c2 = st.columns(2)
+    mi_chk = c1.text_input("Managed identity application ID (optional, hidden)", type="password")
+    grp_chk = c2.text_input("Databricks access group name (optional)")
+    if st.button("Run prerequisite checks", disabled=not scopes):
+        with st.spinner("Checking installation, sign-ins and access..."):
+            st.session_state.pre_results = access.run_checks(org, project, repo, branch, mi_chk or None,
+                                                             grp_chk or None, set(scopes))
+    results = st.session_state.get("pre_results", {})
+    confirmed = set(st.session_state.get("pre_confirmed", []))
+    rows, blocking, to_confirm = access.evaluate(results, scopes, confirmed)
+    if results:
+        mand = [r for r in rows if r["mandatory"] == "yes"]
+        k = st.columns(4)
+        for col, (label, val) in zip(k, [("Mandatory ready", f"{sum(r['status'] == 'ready' for r in mand)}/{len(mand)}"),
+                                         ("Missing", len(blocking)), ("To confirm", len(to_confirm)),
+                                         ("Not needed", sum(r["status"] == "not needed" for r in rows))]):
+            col.markdown(f"<div class='kpi'>{label}<b>{val}</b></div>", unsafe_allow_html=True)
+        if blocking:
+            st.error(f"Not ready: {len(blocking)} mandatory item(s) missing - see 'how' column, or download the access request.")
+        elif to_confirm:
+            st.warning(f"Almost ready: confirm {len(to_confirm)} item(s) with your admin, then tick them below.")
+        else:
+            st.success("Ready to start.")
+    table = pd.DataFrame(rows)
+    table["status"] = table["status"].map(ICON)
+    st.dataframe(table[["status", "area", "requirement", "mandatory", "needed_for", "detail", "why", "how"]],
+                 hide_index=True, width="stretch", height=38 * (len(table) + 1))
+    conf_opts = [r["id"] for r in rows if r["needed_for"] != "-" and results.get(r["id"], (None,))[0] is None]
+    if results and conf_opts:
+        label = {r["id"]: r["requirement"] for r in rows}
+        st.session_state.pre_confirmed = st.multiselect("I have confirmed these with my admin", conf_opts,
+                                                        default=[c for c in confirmed if c in conf_opts],
+                                                        format_func=label.get)
+    if results:
+        st.download_button("Download access request (what's missing)", access.access_request(rows, scopes),
+                           "access_request.md")
+    st.session_state.pre_ready = bool(results) and not blocking
+
+
+def gate(where):
+    """Inventory/convert need the prerequisites to pass, unless the user takes responsibility."""
+    if st.session_state.get("pre_ready"):
+        return True
+    st.warning("Prerequisites not checked or not met (tab 0).")
+    return st.checkbox("Continue anyway - I'll sort out access myself", key=f"override_{where}")
+
 
 with tab_inv:
-    if st.button("Run inventory", disabled=not (org and project and repo and branch)):
+    ok_inv = gate("inv")
+    if st.button("Run inventory", disabled=not (ok_inv and org and project and repo and branch)):
         res, out, err = capture(core.cmd_inventory, ns(out=P("inventory.csv"), report=P("inventory_report.md")))
         if err: st.error(err)
         if res:
@@ -182,7 +226,8 @@ with tab_conv:
         create_vg = c4.checkbox("Store values as secret ADO variable group")
         vg = c4.text_input("Variable group name", "dbx-managed-identity")
         push = c5.checkbox("Push feature branch")
-        if st.button("Validate & convert selected", disabled=not (picked and mi and ng and ag and fb)):
+        ok_conv = gate("conv")
+        if st.button("Validate & convert selected", disabled=not (ok_conv and picked and mi and ng and ag and fb)):
             os.environ.update(MI_APPLICATION_ID=mi, NOTIFICATION_GROUP=ng, DBX_ACCESS_GROUP=ag)  # process memory only
             res, out, err = capture(core.cmd_convert, ns(
                 selection=None, select=None, select_ids=picked, identities=None,

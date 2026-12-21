@@ -116,18 +116,13 @@ def enable():
         return {}
     core.dbx_get = dbx_get
 
-    def check(org="", project="", repo="", branch="", mi_app_id=None):
-        return [("Azure CLI signed in", True, "signed in (demo)"),
-                ("Azure DevOps token (Entra ID)", True, "token obtained (demo)"),
-                ("Repository readable", True, repo or "demo-repo"),
-                (f"Branch '{branch or 'main'}' exists", True, ""),
-                ("Create branch / push rights", None, "not checked without writing; confirm Contribute + Create branch"),
-                ("Databricks CLI installed", True, "Databricks CLI v0.240.0 (demo)"),
-                ("Databricks profile 'demo' signed in", True, "workspace https://adb-demo.azuredatabricks.net"),
-                ("Workspace admin", False, "you only see jobs shared with you"),
-                ("Can list jobs", True, ""),
-                ("Managed identity added to workspace", True if mi_app_id else None,
-                 "found" if mi_app_id else "enter the MI application ID to check"),
-                ("Bundle validate available", True, ""),
-                ("'Service principal: User' role on the MI", None, "confirm with your workspace admin")]
-    access.check = check
+    def run_checks(org="", project="", repo="", branch="", mi_app_id=None, access_group=None, scopes=None):
+        r = {k: (True, "demo") for k, *_ in access.REQUIREMENTS}
+        r.update(dbx_cli=(True, "Databricks CLI v0.240.0 (demo)"), dbx_admin=(False, "you only see jobs shared with you"),
+                 dbx_mi=(True, "found") if mi_app_id else (None, "enter the MI application ID to check"),
+                 dbx_group=(False, "not in workspace") if access_group else (None, "enter the access group name to check"),
+                 ado_library=(None, "can read variable groups; creating needs Creator role"))
+        for k in access.CONFIRM:
+            r[k] = (None, "confirm with your admin (can't be checked without making a change)")
+        return r
+    access.run_checks = run_checks

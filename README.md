@@ -43,15 +43,30 @@ refreshes `requirements.txt` (used by Databricks Apps and plain pip).
 
 | # | Page | What you do |
 |---|---|---|
-| 0 | **Access** | See every permission needed (Azure DevOps, Databricks, Azure), who grants it, and check what you have. Read-only. |
+| 0 | **Prerequisites** | Mandatory first step. Pick what you're migrating (Databricks workflows, ADF pipelines, CI/CD pipelines); it checks installation, sign-ins and access live, shows what's missing, and gives an access request to send to your admin. Read-only. |
 | 1 | **Inventory & report** | Scan the production branch you pick (main, develop, ...) and the live workspace. Counts, candidates, backups, workspace-only jobs. |
 | 2 | **Identities (include / exclude)** | Every service principal app ID and email found, masked. Untick to exclude an identity: it stays unchanged in **every** file. |
 | 3 | **Select & convert** | Pick objects, name the feature branch, type the managed identity / groups (hidden), validate and convert. |
 | 4 | **AI review** | Optional: prioritise the inventory, review the change log, draft the PR. |
 
-### 0 · Access
-![Access](docs/screenshots/01-home-access.png)
-![Access check](docs/screenshots/02-access-check.png)
+### 0 · Prerequisites
+Start here, every developer, every time. Only requirements for the scope you pick are mandatory: for
+Databricks-only work the ADF items show as "not needed", and the reverse.
+
+| Status | Meaning |
+|---|---|
+| ✅ ready | checked live and fine |
+| ❌ missing | mandatory and not there - inventory/convert stay locked until fixed (or you tick "continue anyway") |
+| ⚠️ confirm | can't be checked without making a change; confirm with your admin and tick it |
+| ➖ not needed | outside the scope you picked |
+
+Stages: **setup / inventory / convert** items are mandatory to start; **deploy** items are needed later
+and don't block. "Download access request" produces a table of what's missing and who grants it.
+CLI: `uv run sp2mi-access --scope dbx,adf,cicd --org O --project P --repo R --branch main --request-out access_request.md`
+(exit code 1 when something mandatory is missing).
+
+![Prerequisites](docs/screenshots/01-prerequisites.png)
+![Prerequisites checked](docs/screenshots/02-prerequisites-checked.png)
 
 ### 1 · Inventory & report
 ![Inventory and report](docs/screenshots/03-inventory-report.png)
@@ -75,7 +90,7 @@ Screenshots come from `make demo` (sample data). Retake them after UI changes.
 ## CLI
 
 ```bash
-uv run sp2mi-access --org ORG --project PROJ --repo REPO --branch main
+uv run sp2mi-access --scope dbx,adf,cicd --org ORG --project PROJ --repo REPO --branch main
 uv run sp2mi inventory --org ORG --project PROJ --repo REPO --branch main      # writes inventory.csv, identities.csv, report
 # inventory.csv: put Y in 'convert' for objects;  identities.csv: put N in 'convert' to exclude an identity
 uv run sp2mi convert --org ORG --project PROJ --repo REPO --branch main \
