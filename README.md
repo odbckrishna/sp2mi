@@ -7,7 +7,9 @@ identity, email or secret into the repo.
 Works fully without an LLM. AI is an optional add-on (LangChain), switched on by variables. The AI never
 writes code: every conversion is done by deterministic tools that the AI agent can only call.
 
-![Inventory and report](docs/screenshots/03-inventory-report.png)
+The UI is a guided flow: pick the repo and production branch, read the executive summary, compare current
+vs new, check in on a feature branch, run the repo's CI/CD pipelines and open the pull request. A
+Management page shows, per repo, how many impacted objects are completed and how much is still pending.
 
 ## Quick start (uv)
 
@@ -43,7 +45,26 @@ No Makefile: every command is plain `uv` and works the same in PowerShell, cmd a
 ### Optional AI
 `uv sync --extra anthropic` (or `openai`, `azure`, `ollama`, `databricks`), then set `LLM_PROVIDER`,
 `LLM_MODEL`, `LLM_API_KEY` in `.env` (copy `.env.example`). Switching from Claude to Codex/OpenAI is a
-variable change, no code change.
+variable change, no code change. Real environment variables win over `.env`.
+
+**Local model with Ollama** (no API key, nothing leaves the machine):
+
+```bash
+ollama pull gemma3:4b             # once (~3.3 GB); Ollama from https://ollama.com
+uv sync --extra ollama            # once; a plain `uv sync` later removes the extra again
+```
+
+`.env`:
+
+```
+LLM_PROVIDER=ollama
+LLM_MODEL=gemma3:4b
+```
+
+`LLM_NUM_CTX` sets the context window (default 16384; Ollama's own default is too small for the reviews and
+the agent). gemma3 has no native tool calling, so the agent switches to JSON replies by itself
+(`LLM_TOOL_MODE=auto`); the same tools and rules apply. A 4B model is fine for the summary and PR draft but
+may need more steps or stop early as an agent; the deterministic **Check in** button doesn't need AI at all.
 
 ### AI agent: conversions only through tools
 The model doesn't write or edit code. It drives the conversion tools in `sp_to_mi/tools.py`, which call the
@@ -77,7 +98,7 @@ uv run sp2mi-agent --org O --project P --repo R --branch main --selection invent
     --identities identities.csv [--commit] [--push] "Convert the selected objects and validate them"
 ```
 
-In the UI: tick objects in step 4, then **AI review → Convert with the AI agent**.
+In the UI (with AI on): Migration → step 4 **Check in** → *Or let the AI agent do the conversion*.
 
 ### Office with no internet
 At home, download every wheel into `./wheels`:
@@ -112,6 +133,11 @@ uv lock
 uv export --no-hashes --no-dev --no-emit-project -o requirements.txt
 ```
 
+`uv.lock` is written by uv 0.10; an older uv rewrites the whole file, so re-lock with `uvx uv@0.10.0 lock` if
+yours is older (`uv --version`). `[tool.uv] constraint-dependencies` keeps pyarrow below 26 on Python < 3.12:
+the `databricks` AI extra holds NumPy at 1.x there, and pyarrow 26 needs NumPy 2 (every table in the UI
+would fail).
+
 ### Troubleshooting
 - `error: failed to remove file ...\.venv\Scripts\sp2mi-....exe: ... used by another process`: the UI (or
   another sp2mi command) is still running while `uv run` reinstalls the project after a `pyproject.toml` change.
@@ -124,22 +150,30 @@ Outputs are git-ignored: `work/`, `payloads/`, `inventory.csv`, `inventory_repor
 
 ## Pages
 
-| # | Page | What you do |
-|---|---|---|
-| 0 | **Prerequisites** | Mandatory first step. Pick what you're migrating (Databricks workflows, ADF pipelines, CI/CD pipelines); it checks installation, sign-ins and access live, shows what's missing, and gives an access request to send to your admin. Read-only. |
-| 1 | **Inventory & report** | Scan the production branch you pick (main, develop, ...) and the live workspace. Counts, candidates, backups, workspace-only jobs. |
-| 2 | **Identities (include / exclude)** | Every service principal app ID and email found, masked. Untick to exclude an identity: it stays unchanged in **every** file. |
-| 3 | **Select & convert** | Pick objects, name the feature branch, type the managed identity / groups (hidden), validate and convert. |
-| 4 | **AI review** | Optional: prioritise the inventory, review the change log, draft the PR, or let the AI agent convert the objects you ticked using the conversion tools. |
+Two pages, at the top: **Migration** (a five-step guided flow) and **Management** (progress across repos).
 
-### 0 · Prerequisites
-Start here, every developer, every time. Only requirements for the scope you pick are mandatory: for
-Databricks-only work the ADF items show as "not needed", and the reverse.
+### Migration
+
+| Step | What you do |
+|---|---|
+| 1 · Home | Pick the repository, its production branch (main, develop, ...) and what you're migrating (Databricks workflows, ADF pipelines, CI/CD pipelines). **Submit** checks your access, then scans that branch and the live workspace. Read-only. |
+| 2 · Executive summary | What's in scope and what will change: objects per area, service principal / person → managed identity, emails → notification group, people → access group, manual items, backups. Prerequisites panel, download as Markdown, optional AI view. |
+| 3 · Current vs new | Tick the objects to convert (pending and active ones are ticked), untick identities to exclude (masked), and type the managed identity app ID, notification group and access group (hidden). **Show current vs new** lists every setting that changes, current → new, with the typed value masked. |
+| 4 · Check in | Cuts `feature/...` from the production branch, converts only the ticked objects, validates (Jobs API 2.2, `bundle validate`), checks that no typed value is in any file, commits and pushes. Stores the values in a secret ADO variable group (optional), then drops them from memory. |
+| 5 · CI / CD | Lists the repo's existing Azure DevOps pipelines. Run them on the feature branch (that deploys to **dev**) and watch the stages; runs triggered by the push show up too. Then create the pull request into the production branch: merging it runs the **production** deployment. |
+
+Guard rails, whatever you click: pipelines only run on, and pull requests only open from, `feature/`
+branches; nothing is ever pushed to or run on the production branch. Identity values never reach the repo,
+the payloads, the PR text or a model.
+
+**Prerequisites** are checked live when you press Submit. Only the scope you picked is mandatory (for
+Databricks-only work the ADF items show as "not needed"). The panel is on the summary and check-in steps;
+a missing mandatory item blocks the check-in until it's fixed or you tick "Continue anyway".
 
 | Status | Meaning |
 |---|---|
 | ✅ ready | checked live and fine |
-| ❌ missing | mandatory and not there - inventory/convert stay locked until fixed (or you tick "continue anyway") |
+| ❌ missing | mandatory and not there - check-in stays locked until fixed (or you tick "continue anyway") |
 | ⚠️ confirm | can't be checked without making a change; confirm with your admin and tick it |
 | ➖ not needed | outside the scope you picked |
 
@@ -148,27 +182,27 @@ and don't block. "Download access request" produces a table of what's missing an
 CLI: `uv run sp2mi-access --scope dbx,adf,cicd --org O --project P --repo R --branch main --request-out access_request.md`
 (exit code 1 when something mandatory is missing).
 
-![Prerequisites](docs/screenshots/01-prerequisites.png)
-![Prerequisites checked](docs/screenshots/02-prerequisites-checked.png)
+Excluded identities (step 3) are saved as `identities.csv` (masked value + one-way hash only), which the
+Management page and the CLI (`--identities identities.csv`) reuse.
 
-### 1 · Inventory & report
-![Inventory and report](docs/screenshots/03-inventory-report.png)
+### Management
 
-### 2 · Identities (include / exclude)
-Service principals that belong to other teams or platforms (or anything you don't own) can be excluded
-here. Lists only ever hold a masked value and a one-way hash, never the real ID or email. Save the list
-as `identities.csv` and reuse it from the CLI with `--identities identities.csv`.
+Pick one or more repositories and the production branch, then **Refresh status**. Each repo is cloned
+read-only and every object that's in scope for SP to MI is listed with its status:
 
-![Identities](docs/screenshots/04-identities.png)
+| Status | Meaning |
+|---|---|
+| Completed | converted on the production branch: variable references in place, nothing left for the converter |
+| In review | still pending on the production branch, but converted on an open pull request from a `feature/` branch |
+| Pending | the converter would still change it (service principal, person or email left) |
+| Manual | only manual work left (personal `/Users` folder, SP secret, PAT, Spark OAuth, ...) |
 
-### 3 · Select & convert
-![Select](docs/screenshots/05-select-convert.png)
-![Converted](docs/screenshots/06-converted.png)
+The percentages (completed / pending) are over impacted objects only: objects that never had an identity,
+and the deploy template the tool adds, aren't counted. Identity exclusions from `identities.csv` are
+respected (toggle), so an excluded identity doesn't count as pending. Up to 10 open pull requests per repo
+are checked. "Download status (.csv)" exports the list.
 
-### 4 · AI review
-![AI review](docs/screenshots/07-ai-review.png)
-
-Screenshots come from `uv run sp2mi-demo` (sample data). Retake them after UI changes.
+Screenshots in `docs/screenshots` are from the earlier tabbed UI and need retaking with `uv run sp2mi-demo`.
 
 ## Appearance
 
@@ -176,8 +210,6 @@ Screenshots come from `uv run sp2mi-demo` (sample data). Retake them after UI ch
 - **Accent**: sidebar → Appearance → Indigo, Teal, Copper or Graphite (default in `config.yaml` → `ui.accent`).
 - Design system lives in `sp_to_mi/ui.py` (colour tokens, header, progress track, cards, badges, tables);
   base colours for both modes are in `.streamlit/config.toml`. No web fonts or external assets are loaded.
-
-![Light theme](docs/screenshots/00-light-theme.png)
 
 ## CLI
 
@@ -213,7 +245,7 @@ databricks apps deploy sp-to-mi --source-code-path /Workspace/Shared/apps/sp-to-
 ```
 
 Databricks API calls use the app's own identity. Databricks Apps can't sign in to Azure DevOps with a managed
-identity today, so use the app for the Prerequisites and report pages and run inventory/convert locally.
+identity today, and both pages need Azure DevOps, so run the Migration and Management pages locally.
 
 ## What convert does
 
@@ -250,5 +282,6 @@ service connections (convert to workload identity federation), ADF linked servic
 
 ## Not yet done
 
-- Tested offline on sample data only; first real run should be on a non-production project.
+- Tested offline on sample data only; first real run should be on a non-production project. The CI/CD step
+  and the Management page's pull request check have only run against the demo's simulated Azure DevOps.
 - No apply-to-workspace step yet (payloads are prepared; applying via the Databricks CLI is next).

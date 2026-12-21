@@ -3,8 +3,9 @@ Demo mode: explore the whole UI with a built-in sample repo and sample workspace
 Run:  uv run sp2mi-demo   (same as SP2MI_DEMO=1 streamlit run app.py)
 Nothing leaves your machine; the "Azure DevOps repo" is a local git repo in a temp folder.
 """
-import json, os, subprocess, tempfile
+import json, os, re, subprocess, tempfile, time
 from pathlib import Path
+from urllib.parse import unquote
 
 SAMPLE = {
     "databricks.yml": "bundle:\n  name: demo\ninclude:\n  - resources/*.yml\n",
@@ -70,9 +71,73 @@ WORKSPACE = {
 }
 
 
+# Azure DevOps in demo mode: the repo's two existing pipelines, simulated runs and pull requests.
+PIPELINES = {11: ("databricks-ci-cd", ["Validate bundle", "Deploy dev"]), 12: ("adf-ci-cd", ["Validate ADF", "Deploy dev"])}
+ADO = {"runs": [], "prs": []}
+STAGE_SECONDS = 4
+
+
+def _run_view(run):
+    """A simulated run: each stage takes a few seconds."""
+    names = PIPELINES[run["pid"]][1]
+    done = int((time.time() - run["t0"]) // STAGE_SECONDS)
+    stages = [dict(type="Stage", name=n, order=i, state="completed" if i < done else "inProgress" if i == done else "pending",
+                   result="succeeded" if i < done else None) for i, n in enumerate(names)]
+    finished = done >= len(names)
+    return stages, dict(id=run["id"], buildNumber=f"2026.{run['id']}", definition={"id": run["pid"], "name": PIPELINES[run["pid"]][0]},
+                        status="completed" if finished else "inProgress", result="succeeded" if finished else None,
+                        _links={"web": {"href": f"https://dev.azure.com/contoso/DataPlatform/_build/results?buildId={run['id']}"}})
+
+
+def _queue(pid, branch):
+    run = dict(id=1000 + len(ADO["runs"]), pid=pid, branch=branch, t0=time.time())
+    ADO["runs"].append(run)
+    return run
+
+
+def ado_call(origin):
+    def call(method, org, project, path, params=None, body=None):
+        params = params or {}
+        if path == "git/repositories":
+            return {"value": [{"id": "r1", "name": "adf-databricks"}]}
+        m = re.fullmatch(r"git/repositories/([^/]+)(?:/(refs|pullrequests))?", path)
+        if m and not m.group(2):
+            return {"id": "r1", "name": unquote(m.group(1))}
+        if m and m.group(2) == "refs":
+            heads = subprocess.run(["git", "--git-dir", str(origin), "for-each-ref", "--format=%(refname)", "refs/heads"],
+                                   capture_output=True, text=True).stdout.split()
+            return {"value": [{"name": h} for h in heads]}
+        if m and method == "POST":
+            pr = {"pullRequestId": 100 + len(ADO["prs"]), "sourceRefName": body["sourceRefName"],
+                  "targetRefName": body["targetRefName"], "title": body["title"]}
+            ADO["prs"].append(pr)
+            return pr
+        if m:
+            return {"value": [p for p in ADO["prs"] if p["targetRefName"] == params.get("searchCriteria.targetRefName")]}
+        if path == "build/definitions":
+            return {"value": [{"id": i, "name": n, "path": "\\"} for i, (n, _) in PIPELINES.items()]}
+        m = re.fullmatch(r"pipelines/(\d+)/runs", path)
+        if m:
+            branch = body["resources"]["repositories"]["self"]["refName"].removeprefix("refs/heads/")
+            run = _queue(int(m.group(1)), branch)
+            return {"id": run["id"], "name": f"2026.{run['id']}", "state": "inProgress",
+                    "_links": {"web": {"href": f"https://dev.azure.com/contoso/DataPlatform/_build/results?buildId={run['id']}"}}}
+        if path == "build/builds":
+            branch = params["branchName"].removeprefix("refs/heads/")
+            if branch.startswith("feature/") and not any(r["branch"] == branch for r in ADO["runs"]):
+                _queue(11, branch)   # the push triggers the CI pipeline (trigger on feature/*)
+            return {"value": [_run_view(r)[1] for r in reversed(ADO["runs"]) if r["branch"] == branch]}
+        m = re.fullmatch(r"build/builds/(\d+)/timeline", path)
+        if m:
+            run = next(r for r in ADO["runs"] if r["id"] == int(m.group(1)))
+            return {"records": _run_view(run)[0]}
+        return {}
+    return call
+
+
 def enable():
     """Patch core so clone/sign-in/Databricks calls use local sample data."""
-    from sp_to_mi import access, core
+    from sp_to_mi import access, ado, core
     base = Path(tempfile.gettempdir(), "sp2mi-demo")
     origin = base / "origin.git"
     env = {**os.environ, "GIT_AUTHOR_NAME": "demo", "GIT_AUTHOR_EMAIL": "demo@example.com",
@@ -115,6 +180,8 @@ def enable():
             return {"access_control_list": []}
         return {}
     core.dbx_get = dbx_get
+    ado._call = ado_call(origin)
+    core.create_variable_group = lambda org, project, name, values: None   # nothing leaves the machine
 
     def run_checks(org="", project="", repo="", branch="", mi_app_id=None, access_group=None, scopes=None):
         r = {k: (True, "demo") for k, *_ in access.REQUIREMENTS}

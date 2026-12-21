@@ -1,42 +1,20 @@
 """Conversion tools without an LLM: selection gate, identity exclusion, redaction, validation, commit guard.
-Plus the LangChain agent loop with a scripted model (skipped when langchain-core isn't installed)."""
+Plus the LangChain agent loop with a scripted model (skipped when langchain-core isn't installed).
+The `tmp` fixture (sample repo as a local origin) is in conftest.py."""
 import json, os, re, subprocess
 from pathlib import Path
 
 import pytest
 
 from sp_to_mi import core, llm, tools
-from sp_to_mi.demo import SAMPLE
 
 SECRETS = dict(MI_APPLICATION_ID="11111111-2222-3333-4444-555555555555",
                NOTIFICATION_GROUP="dataops@contoso.com", DBX_ACCESS_GROUP="dbx-admins")
-GIT_ENV = dict(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
 
 
 def leaks_raw(text):
     """Any unmasked email or GUID left in text sent to a model?"""
     return bool(core.EMAIL_RE.search(text) or re.search(core.GUID, text))
-
-
-@pytest.fixture
-def tmp(tmp_path, monkeypatch):
-    for k, v in GIT_ENV.items():
-        monkeypatch.setenv(k, v)
-    run = lambda *a, cwd=None: subprocess.run(a, cwd=cwd, check=True, capture_output=True)  # noqa: E731
-    run("git", "init", "-q", "--bare", str(tmp_path / "origin.git"))
-    seed = tmp_path / "seed"
-    run("git", "init", "-q", "-b", "main", str(seed))
-    for f, c in SAMPLE.items():
-        Path(seed, f).parent.mkdir(parents=True, exist_ok=True); Path(seed, f).write_text(c)
-    run("git", "add", ".", cwd=seed); run("git", "commit", "-qm", "init", cwd=seed)
-    run("git", "push", "-q", str(tmp_path / "origin.git"), "main", cwd=seed)
-    monkeypatch.setattr(core, "clone", lambda o, p, r, b, d: run("git", "clone", "-q", "--branch", b,
-                                                                  str(tmp_path / "origin.git"), d))
-    monkeypatch.setattr(core, "token", lambda r: "x")
-    monkeypatch.setattr(core, "repo_mode", lambda: "git")
-    monkeypatch.setattr(core, "default_dbx_host", lambda: None)
-    monkeypatch.setattr(core, "ALLOWED", None)
-    return tmp_path
 
 
 def session(tmp, **kw):
@@ -166,7 +144,8 @@ def test_agent_only_acts_through_tools(tmp):
         AIMessage(content="Converted sales_etl; validation passed; commit not allowed."),
     ])
     s = session(tmp, selected={n["sales_etl"]})
-    answer, steps = llm.run_agent(s, "Convert sales_etl and tell john.smith@contoso.com", model=model)
+    answer, steps = llm.run_agent(s, "Convert sales_etl and tell john.smith@contoso.com", model=model,
+                                  tool_mode="auto")
 
     assert set(tools.TOOL_NAMES) == model.tools
     assert answer.startswith("Converted sales_etl")
@@ -180,8 +159,96 @@ def test_agent_only_acts_through_tools(tmp):
     assert "j***@contoso.com" in sent and not leaks_raw(sent), "model must only see masked data"
 
 
+def test_agent_without_native_tool_calling_uses_json(tmp):
+    """Models like gemma3 on Ollama have no tool calling: the agent falls back to JSON replies, same tools."""
+    pytest.importorskip("langchain_core")
+    from langchain_core.messages import AIMessage
+
+    n = ids(tmp)
+
+    class NoToolsModel:
+        def __init__(self, replies):
+            self.replies, self.seen = list(replies), []
+
+        def bind_tools(self, lc_tools):
+            class Bound:
+                def invoke(self, msgs):
+                    raise RuntimeError("registry.ollama.ai/library/gemma3:4b does not support tools (status code: 400)")
+            return Bound()
+
+        def invoke(self, msgs):
+            self.seen.append(list(msgs))
+            return AIMessage(content=self.replies.pop(0))
+
+    model = NoToolsModel([
+        '{"tool": "list_objects", "args": {"only_selected": true}}',
+        'Sure:\n```json\n{"tool": "convert_databricks_bundle_job", "object_id": %s}\n```' % json.dumps(n["sales_etl"]),
+        "I will now validate.",                                              # no JSON: asked again
+        '{"tool": "convert_databricks_bundle_job", "args": {"object_id": %s}}' % json.dumps(n["sales_etl_backup"]),
+        '{"tool": "validate_changes", "args": {}}',
+        '{"answer": "Converted sales_etl; validation passed."}',
+    ])
+    s = session(tmp, selected={n["sales_etl"]})
+    answer, steps = llm.run_agent(s, "Convert sales_etl for john.smith@contoso.com", model=model, tool_mode="auto")
+
+    assert answer == "Converted sales_etl; validation passed."
+    assert [x["tool"] for x in steps] == ["list_objects", "convert_databricks_bundle_job",
+                                          "convert_databricks_bundle_job", "validate_changes"]
+    assert json.loads(steps[1]["result"])["status"] == "converted"
+    assert "not selected" in json.loads(steps[2]["result"])["error"], "the tools still enforce the selection"
+    assert json.loads(steps[3]["result"])["ready_to_commit"] is True
+    assert "${var.mi_application_id}" in Path(s.dest, "resources/jobs.yml").read_text()
+    system = model.seen[0][0].content
+    assert "convert_databricks_bundle_job(object_id: string)" in system and '{"answer"' in system
+    sent = "\n".join(str(m.content) for m in model.seen[-1])
+    assert "j***@contoso.com" in sent and not leaks_raw(sent), "model must only see masked data"
+
+
+def test_agent_native_mode_does_not_fall_back(tmp):
+    pytest.importorskip("langchain_core")
+
+    class NoTools:
+        def bind_tools(self, lc_tools):
+            return self
+
+        def invoke(self, msgs):
+            raise RuntimeError("model does not support tools")
+
+    with pytest.raises(RuntimeError, match="support tools"):
+        llm.run_agent(session(tmp), "Convert", model=NoTools(), tool_mode="native")
+
+
+def test_llm_settings_come_from_dotenv(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for k in ("LLM_PROVIDER", "LLM_MODEL", "LLM_NUM_CTX", "LLM_TOOL_MODE", "MI_APPLICATION_ID"):
+        monkeypatch.delenv(k, raising=False)
+    Path(tmp_path, ".env").write_text(f"LLM_PROVIDER=ollama\nLLM_MODEL=gemma3:4b\nLLM_NUM_CTX=8192\n"
+                                      f"MI_APPLICATION_ID={SECRETS['MI_APPLICATION_ID']}\n")
+    s = llm.settings()
+    assert (s["provider"], s["model"], s["num_ctx"], s["tool_mode"]) == ("ollama", "gemma3:4b", 8192, "auto")
+    assert llm.enabled()
+    assert "MI_APPLICATION_ID" not in os.environ, "only LLM_ settings are read; the environment is not changed"
+    monkeypatch.setenv("LLM_PROVIDER", "none")
+    assert not llm.enabled(), "a real environment variable wins over .env"
+
+
 def test_tool_list_cli(capsys, monkeypatch):
     monkeypatch.setattr("sys.argv", ["sp2mi-agent", "--list-tools"])
     tools.main()
     out = capsys.readouterr().out
-    assert all(n in out for n in tools.TOOL_NAMES) and len(tools.TOOL_NAMES) == 16
+    assert all(n in out for n in tools.TOOL_NAMES) and len(tools.TOOL_NAMES) == 17
+
+
+def test_identity_filter_is_scoped_per_call_and_thread(monkeypatch):
+    import threading
+    monkeypatch.setattr(core, "ALLOWED", None)
+    jane, seen = "jane.doe@contoso.com", {}
+    with core.identity_filter({core.ident_key("someone@else.com")}):
+        assert not core.allowed(jane)
+        t = threading.Thread(target=lambda: seen.update(other_session=core.allowed(jane)))
+        t.start(); t.join()
+        with core.identity_filter(None):
+            assert core.allowed(jane)
+        assert not core.allowed(jane), "the outer filter is back after a nested one"
+    assert seen["other_session"], "another session (thread) is never affected"
+    assert core.allowed(jane) and core.ALLOWED is None, "nothing is left behind"

@@ -42,3 +42,6 @@ packages = ["sp_to_mi"]
 
 [tool.uv]
 default-groups = ["dev"]
+# The 'databricks' AI extra (databricks-connect) keeps NumPy < 2 on Python < 3.12, and pyarrow 26 needs NumPy 2.
+# Without this cap every st.data_editor / st.dataframe fails on Python 3.11.
+constraint-dependencies = ["pyarrow<26; python_full_version < '3.12'"]

@@ -60,12 +60,129 @@ def _clip(text, limit=MAX_TEXT):
     return text if len(text) <= limit else text[:limit] + f"\n... ({len(text) - limit} more characters)"
 
 
+def feature_name(name):
+    name = (name or "").strip() or "feature/mi-migration"
+    return name if name.startswith("feature/") else "feature/" + name
+
+
+# ------------------------------------------------------------------ current vs new (line pairs of a dry run)
+_STRUCT = re.compile(r'^\s*(?:[\[\]{},]+|"[^"]+"\s*:\s*[\[{]|-?\s*[\w.-]+:)\s*$')
+_REF_ENV = [(re.compile(r"\$\{var\.(\w+)\}"), lambda m: core.VARS.get(m.group(1), ("",))[0]),
+            (re.compile(r"__([A-Z_]+)__"), lambda m: m.group(1)),
+            (re.compile(r"\$\(([A-Z_]+)\)"), lambda m: m.group(1)),
+            (re.compile(r"globalParameters\.notification_group"), lambda m: "NOTIFICATION_GROUP")]
+
+
+def ref_vars(text):
+    """Variable names (MI_APPLICATION_ID, ...) referenced in a converted line."""
+    found = [f(m) for rx, f in _REF_ENV for m in rx.finditer(text)]
+    return [v for v in dict.fromkeys(found) if v in {e for e, _ in core.VARS.values()}]
+
+
+def _indent(s):
+    return len(s) - len(s.lstrip())
+
+
+def _parent(lines, i):
+    """The key a line sits under (skips bare brackets), for naming the setting."""
+    ind = _indent(lines[i])
+    for j in range(i - 1, -1, -1):
+        s = lines[j]
+        if s.strip() and _indent(s) < ind:
+            if re.fullmatch(r"[\[\]{},\s]+", s):
+                ind = _indent(s)
+                continue
+            return s.strip()
+    return ""
+
+
+def _setting(text, parent):
+    p = parent.lower()
+    if "run_as" in p or "run_as" in text:
+        return "Run as"
+    if re.search(r"user_name|group_name|permission_level|\blevel\b|DBX_ACCESS_GROUP|dbx_access_group", text) \
+            or "permission" in p or "access_control" in p:
+        return "Permission"
+    if "@" in text or "notification_group" in text.lower() or "email" in p or "notif" in p:
+        return "Notification email"
+    if re.search(r"service_principal|servicePrincipalId|client[_-]?id|mi_application_id", text, re.I):
+        return "Service principal → managed identity"
+    if re.search(r"authentication|accessToken|MSI", text):
+        return "ADF authentication"
+    return "Other"
+
+
+def _clean(line):
+    return line.strip().rstrip(",").removeprefix("- ")
+
+
+_MISSING = object()
+
+
+def _show(v, missing):
+    if v is _MISSING:
+        return missing
+    return _clip(json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v), 140)
+
+
+def _jdiff(a, b, path, out):
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in list(a) + [k for k in b if k not in a]:
+            _jdiff(a.get(k, _MISSING), b.get(k, _MISSING), f"{path}.{k}" if path else k, out)
+    elif isinstance(a, list) and isinstance(b, list):
+        for i in range(max(len(a), len(b))):
+            x, y = (a[i] if i < len(a) else _MISSING), (b[i] if i < len(b) else _MISSING)
+            if isinstance(x, dict) and isinstance(y, dict) and set(x) != set(y):
+                out.append((f"{path}[{i}]", x, y))        # e.g. an ACL entry: show the whole entry
+            else:
+                _jdiff(x, y, f"{path}[{i}]", out)
+    elif a != b:
+        out.append((path, a, b))
+
+
+def change_pairs(old, new, as_json=False):
+    """[(setting, where, current, new)] for every change between two texts (JSON compared by key path)."""
+    out = []
+    if as_json:
+        diffs = []
+        _jdiff(json.loads(old), json.loads(new), "", diffs)
+        for path, a, b in diffs:
+            cur, nxt = _show(a, "(not set)"), _show(b, "(removed)")
+            out.append((_setting(f"{path} {cur} {nxt}", path), path, cur, nxt))
+        return out
+    a, b = old.splitlines(), new.splitlines()
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        for k in range(max(i2 - i1, j2 - j1)):
+            i, j = i1 + k, j1 + k
+            cur, nxt = (a[i] if i < i2 else ""), (b[j] if j < j2 else "")
+            if all(not x.strip() or _STRUCT.match(x) for x in (cur, nxt)):
+                continue
+            parent = _parent(a, i) if cur else _parent(b, j)
+            out.append((_setting(f"{cur} {nxt}", parent), parent.rstrip(":"),
+                        _clean(cur) or "(not set)", _clean(nxt) or "(removed)"))
+    return out
+
+
+def filtered(fn):
+    """Run a session method with the session's identity filter (scoped to this call and thread)."""
+    @functools.wraps(fn)
+    def run(self, *a, **kw):
+        with core.identity_filter(self.allowed):
+            return fn(self, *a, **kw)
+    return run
+
+
 def tool(fn):
-    """Mark a session method as a tool. Results are redacted; core's exits become ToolError."""
+    """Mark a session method as a tool. Runs with the session's identity filter; results are redacted;
+    core's exits become ToolError."""
+    inner = filtered(fn)
+
     @functools.wraps(fn)
     def run(self, *a, **kw):
         try:
-            return redact(fn(self, *a, **kw))
+            return redact(inner(self, *a, **kw))
         except SystemExit as e:
             raise ToolError(redact(str(e))) from None
     run.is_tool = True
@@ -78,8 +195,7 @@ class ConversionSession:
                  values=None, allow_commit=False, change_log="change_log.csv"):
         self.org, self.project, self.repo, self.branch = org, project, repo, branch
         self.selected = set(selected or [])
-        fb = (feature_branch or "").strip() or "feature/mi-migration"
-        self.feature = fb if fb.startswith("feature/") else "feature/" + fb
+        self.feature = feature_name(feature_branch)   # created at the first conversion
         self.host = databricks_host
         self.workdir, self.payload_dir, self.change_log = str(workdir), str(payload_dir), str(change_log)
         self.allowed = set(allowed_keys) if allowed_keys is not None else None
@@ -90,7 +206,7 @@ class ConversionSession:
         self.dest, self.items, self.idents, self.ws = None, {}, [], None
         self.converted = {}          # object id -> converted item (an exported workspace job becomes a JSON job)
         self.log, self.scaffold_log = [], []
-        self.dirty = self.committed = False
+        self.dirty = self.committed = self.pushed = self.branch_started = False
 
     # ------------------------------------------------------------ helpers (not tools)
     def _ready(self):
@@ -106,9 +222,6 @@ class ConversionSession:
             if redact(it["id"]) == oid or str(it["no"]) == oid:
                 return it
         raise ToolError(f"Unknown object '{oid}'. Use list_objects to see the ids.")
-
-    def _filter(self):
-        core.ALLOWED = self.allowed
 
     def _ctx(self, payload_dir=None):
         return dict(host=self.host, ws=self.ws, payload_dir=payload_dir or self.payload_dir, errors=[])
@@ -155,7 +268,10 @@ class ConversionSession:
                             "ask the user to select it (Convert tab, or convert=Y in inventory.csv).")
         if it["id"] in self.converted:
             raise ToolError(f"'{it['name']}' is already converted.")
-        self._filter()
+        if not self.branch_started:
+            self.feature = feature_name(self.feature)
+            core.start_branch(self.dest, self.feature)
+            self.branch_started = True
         ctx, log, conv = self._ctx(), [], it
         if kind == "WORKSPACE_ONLY":
             conv, log = core.export_workspace_job(self.dest, it, ctx)
@@ -168,10 +284,73 @@ class ConversionSession:
                     status="converted with validation errors - nothing can be committed until fixed"
                     if ctx["errors"] else "converted")
 
+    def _before_text(self, it):
+        """The object as the converter sees it before converting (JSON normalised, so only real changes show)."""
+        kind = it["id"].partition(":")[0]
+        if kind in ("DBX_JOB_JSON", "WORKSPACE_ONLY"):
+            live = (self.ws or {}).get(it["name"]) if kind == "DBX_JOB_JSON" else None
+            if kind == "WORKSPACE_ONLY" or live:
+                d = core.ws_get_job(self.host, int(live["job_id"] if live else it["id"].partition(":")[2]))
+            else:
+                d = json.loads(core.item_path(self.dest, it).read_text(encoding="utf-8"))
+            s, acl, _ = core.clean_job(d)
+            acl = core._acl_core(acl)
+            return json.dumps({**s, **({"access_control_list": acl} if acl else {})}, indent=2)
+        text = core.object_text(self.dest, it)
+        return json.dumps(json.loads(text), indent=4) if kind == "ADF_LINKED_SERVICE" else text
+
+    @filtered
+    def compare(self, object_ids):
+        """Current vs new for every change the converters would make to these objects (dry run on a copy,
+        nothing changes). Rows: id, object, type, file, setting, where, current, new. Masked."""
+        self._ready()
+        rows = []
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp, "repo")
+            shutil.copytree(self.dest, copy, ignore=shutil.ignore_patterns(".git"))
+            ctx = self._ctx(payload_dir=str(Path(tmp, "payloads")))
+            for oid in object_ids:
+                it, conv = self._item(oid), None
+                old = self._before_text(it)
+                conv = it
+                if it["id"].startswith("WORKSPACE_ONLY:"):
+                    conv, _ = core.export_workspace_job(str(copy), it, ctx)
+                core.CONVERTERS[conv["id"].partition(":")[0]](str(copy), conv, ctx)
+                new = core.object_text(copy, conv)
+                as_json = not conv["id"].startswith(("DBX_BUNDLE_JOB:", "CI_PIPELINE:"))
+                rows += [dict(id=it["id"], object=it["name"], type=it["type"], file=conv["file"], setting=s,
+                              where=w, current=c, new=n)
+                         for s, w, c, n in change_pairs(old, new, as_json)]
+        return redact(rows)
+
+    @filtered
+    def statuses(self):
+        """{object id: dict(status, todo, manual)} on the production branch, honouring the identity filter."""
+        self._ready()
+        out = {}
+        for oid, it in self.items.items():
+            if oid.startswith("WORKSPACE_ONLY:"):
+                pend = core.is_candidate(it["identity_issues"])
+                out[oid] = dict(status="Pending" if pend else "Not impacted",
+                                todo=[it["identity_issues"]] if pend else [], manual=[])
+            else:
+                out[oid] = core.object_status(self.dest, it)
+        return out
+
+    def push(self):
+        """Push the committed feature branch. A person's action from the UI/CLI - never a tool for a model."""
+        if not self.committed:
+            raise ToolError("Nothing committed to push.")
+        try:
+            core.push(self.dest, self.feature)
+        except SystemExit as e:
+            raise ToolError(redact(str(e))) from None
+        self.pushed = True
+        return self.feature
+
     def _checks(self):
         """Deploy scaffolding, Jobs API validation, bundle validate and the compliance guard."""
         items = list(self.converted.values())
-        self._filter()
         for entry in core.scaffold(self.dest, items):
             if entry not in self.scaffold_log:
                 self.scaffold_log.append(entry)
@@ -193,7 +372,6 @@ class ConversionSession:
             core.clone(self.org, self.project, self.repo, self.branch, str(dest))
             if not Path(f"{dest}__base").exists():   # snapshot for show_changes (REST mode already keeps one)
                 shutil.copytree(dest, f"{dest}__base", ignore=shutil.ignore_patterns(".git"))
-            core.start_branch(str(dest), self.feature)
             self.dest = str(dest)
             items = core.discover(dest)
             self.host = (self.host or core.default_dbx_host() or "").rstrip("/") or None
@@ -253,7 +431,6 @@ class ConversionSession:
         """Dry run: what the conversion tool would change in this object (unified diff) and the validation
         result. Changes nothing in the working copy."""
         it = self._item(object_id)
-        self._filter()
         with tempfile.TemporaryDirectory() as tmp:
             copy = Path(tmp, "repo")
             shutil.copytree(self.dest, copy, ignore=shutil.ignore_patterns(".git"))
@@ -262,6 +439,14 @@ class ConversionSession:
             files, diff = self._diff(self.dest, copy)
         return dict(object=it["name"], would_change=files, changes=log, validation_errors=ctx["errors"], diff=diff,
                     selected_by_user=it["id"] in self.selected)
+
+    @tool
+    def current_vs_new(self, object_id: str):
+        """Current vs new value of every setting the conversion would change in this object (run as,
+        permissions, notification emails, service principal IDs, ADF authentication). Changes nothing."""
+        it = self._item(object_id)
+        return dict(object=it["name"], changes=[{k: r[k] for k in ("setting", "where", "current", "new")}
+                                                for r in self.compare([it["id"]])])
 
     @tool
     def convert_databricks_bundle_job(self, object_id: str):

@@ -25,7 +25,7 @@ on the build agent). No PATs.
       --selection inventory.csv [--create-variable-group] [--push]
   (with neither --selection nor --select it shows the list and asks which numbers to convert)
 """
-import argparse, csv, getpass, json, os, re, shutil, subprocess, sys, tempfile
+import argparse, contextlib, csv, getpass, json, os, re, shutil, subprocess, sys, tempfile, threading
 from pathlib import Path
 
 ADO_RESOURCE = "499b84ac-1321-427f-aa17-267ca6975798/.default"   # Azure DevOps
@@ -69,6 +69,23 @@ GUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]
 SP_ID_RE = re.compile(r"(service_principal_name|servicePrincipalId|client[_-]?id|ARM_CLIENT_ID|AZURE_CLIENT_ID|"
                       r"applicationId|application_id)[\"'\s:=]+[\"']?(" + GUID + r")", re.I)
 ALLOWED = None   # None = convert every identity; else set of identity keys (hashes) the user included
+_SCOPE, _UNSET = threading.local(), object()
+
+
+@contextlib.contextmanager
+def identity_filter(keys):
+    """Use this identity filter (set of keys; None = every identity) for one operation in this thread, then put
+    the previous one back. The UI serves several sessions from one process, each in its own thread, so one
+    session's exclusions never apply to another's and nothing is left behind. Outside it, ALLOWED applies (CLI)."""
+    prev = getattr(_SCOPE, "keys", _UNSET)
+    _SCOPE.keys = keys
+    try:
+        yield
+    finally:
+        if prev is _UNSET:
+            del _SCOPE.keys
+        else:
+            _SCOPE.keys = prev
 
 
 def ident_key(value):
@@ -82,16 +99,24 @@ def mask_id(v):
 
 
 def allowed(value):
-    return ALLOWED is None or ident_key(value) in ALLOWED
+    keys = getattr(_SCOPE, "keys", _UNSET)
+    keys = ALLOWED if keys is _UNSET else keys
+    return keys is None or ident_key(value) in keys
+
+
+def read_identity_filter(path):
+    """identities.csv -> (included keys, number excluded). Rows with convert=N are excluded."""
+    with open(path) as f:
+        rows = list(csv.DictReader(f))
+    keys = {r["key"] for r in rows if r.get("convert", "Y").strip().upper() not in ("N", "NO")}
+    return keys, len(rows) - len(keys)
 
 
 def load_identity_filter(path):
     """identities.csv from inventory: rows with convert=N are excluded, everything else included."""
     global ALLOWED
-    with open(path) as f:
-        rows = list(csv.DictReader(f))
-    ALLOWED = {r["key"] for r in rows if r.get("convert", "Y").strip().upper() not in ("N", "NO")}
-    return len(rows) - len(ALLOWED)
+    ALLOWED, excluded = read_identity_filter(path)
+    return excluded
 
 
 def collect_identities(root):
@@ -866,38 +891,104 @@ def find_leaks(root, values):
 
 
 # Fixed, reviewed steps for findings that are never changed automatically. Shown by the CLI/UI and returned
-# by the manual_guidance tool, so no model ever writes these fixes.
+# by the manual_guidance tool, so no model ever writes these fixes. Last field: does it keep the object from
+# counting as completed (a service connection can't be checked from the repo, so it doesn't).
 MANUAL_PLAYBOOK = [
     (USER_PATH_RE, "Code in a personal /Users/<email>/ folder",
      "Not rewritten automatically: the job breaks if the new path doesn't exist yet. Move the notebook/file to "
-     "/Workspace/Shared/... or a Git folder, update the task's notebook_path / python_file, then convert again."),
+     "/Workspace/Shared/... or a Git folder, update the task's notebook_path / python_file, then convert again.", True),
     (re.compile(r"fs\.azure\.account\.oauth2", re.I), "Spark OAuth settings with a service principal",
      "Remove the fs.azure.account.oauth2.* keys from spark_conf / code. Create a Unity Catalog storage credential "
      "backed by an Access Connector (managed identity) and an external location for the storage path; grant "
-     "READ FILES / WRITE FILES to the access group."),
+     "READ FILES / WRITE FILES to the access group.", True),
     (re.compile(r"dapi[0-9a-f]{32}", re.I), "Databricks personal access token in code",
      "Delete it from the code and revoke it (User Settings > Developer > Access tokens). Use the managed "
-     "identity instead (OAuth / Databricks CLI profile; ADF linked service with MSI)."),
+     "identity instead (OAuth / Databricks CLI profile; ADF linked service with MSI).", True),
     (re.compile(r"client[_-]?secret|ARM_CLIENT_SECRET|AZURE_CLIENT_SECRET|servicePrincipalKey", re.I),
      "Service principal secret",
      "Remove it. Azure DevOps: use a workload identity federation service connection. Databricks: the managed "
-     "identity. After cutover delete the secret from Key Vault and the app registration."),
+     "identity. After cutover delete the secret from Key Vault and the app registration.", True),
     (re.compile(r"azureSubscription|connectedServiceName"), "Azure DevOps service connection",
      "Convert it to workload identity federation: Project settings > Service connections > the connection > "
-     "Convert. No pipeline change needed."),
+     "Convert. No pipeline change needed.", False),
 ]
 ADF_LS_NO_RESOURCE = ("ADF linked service without workspaceResourceId",
                       "Add typeProperties.workspaceResourceId (the Databricks workspace's Azure resource ID), give the "
                       "ADF managed identity Contributor on the workspace, then convert the linked service again.")
 
 
-def manual_guidance(text, item_type=""):
+def manual_guidance(text, item_type="", blocking_only=False):
     """[(finding, steps)] for manual items in this object's text."""
-    out = [(title, steps) for rx, title, steps in MANUAL_PLAYBOOK if rx.search(text)]
+    out = [(title, steps) for rx, title, steps, blocks in MANUAL_PLAYBOOK
+           if rx.search(text) and (blocks or not blocking_only)]
     if item_type.startswith("ADF Databricks linked") and "workspaceResourceId" not in text \
             and '"MSI"' not in text and '"credential"' not in text:
         out.append(ADF_LS_NO_RESOURCE)
     return out
+
+
+# ------------------------------------------------------------------ status (read-only, for tracking)
+MI_MARKERS = re.compile(r"\$\{var\.(?:mi_application_id|notification_group|dbx_access_group)\}|"
+                        r"__(?:MI_APPLICATION_ID|NOTIFICATION_GROUP|DBX_ACCESS_GROUP)__|"
+                        r"\$\((?:MI_APPLICATION_ID|NOTIFICATION_GROUP|DBX_ACCESS_GROUP)\)|"
+                        r"globalParameters\.notification_group|\"authentication\"\s*:\s*\"MSI\"|\"credential\"\s*:\s*\{")
+
+
+def object_text(root, item):
+    """The object's text in the repo (only its job block for a bundle job)."""
+    text = item_path(root, item).read_text(encoding="utf-8", errors="ignore")
+    if item["id"].startswith("DBX_BUNDLE_JOB:"):
+        lines = text.splitlines(keepends=True)
+        s, e = yaml_job_blocks(lines)[item["id"].partition("#")[2]]
+        text = "".join(lines[s:e])
+    return text
+
+
+def _acl_core(acl):
+    return [{k: v for k, v in e.items() if k in ACL_PRINCIPALS | {"permission_level"}} for e in acl]
+
+
+def pending_changes(root, item, text=None):
+    """What converting this object would still change, without changing anything. Honours the identity
+    filter (ALLOWED), so excluded identities never count as pending. [] = nothing left to convert."""
+    kind = item["id"].partition(":")[0]
+    text = object_text(root, item) if text is None else text
+    keep = lambda log: [x for x in log if "excluded" not in x]   # noqa: E731
+    if kind in ("DBX_BUNDLE_JOB", "CI_PIPELINE"):
+        new, log = rewrite_text(text, "bundle" if kind == "DBX_BUNDLE_JOB" else "pipeline")
+        return keep(log) if new != text else []
+    if kind == "ADF_PIPELINE":
+        n = sum(1 for m in EMAIL_SUB_RE.finditer(text) if allowed(m.group(0)))
+        return [f"{n} email(s) -> ADF global parameter notification_group"] if n else []
+    if kind == "ADF_LINKED_SERVICE":
+        tp = json.loads(text)["properties"]["typeProperties"]
+        if tp.get("authentication") == "MSI" or tp.get("credential"):
+            return []
+        return ["token auth -> ADF managed identity (MSI)" if tp.get("workspaceResourceId")
+                else "MANUAL: needs workspaceResourceId before switching to MSI"]
+    if kind == "DBX_JOB_JSON":
+        import copy
+        s, acl, _ = clean_job(json.loads(text))
+        before = json.dumps([s, _acl_core(acl)], sort_keys=True)
+        s2, acl2, log = convert_settings(copy.deepcopy(s), copy.deepcopy(acl))
+        return keep(log) if json.dumps([s2, acl2], sort_keys=True) != before else []
+    return []
+
+
+DEPLOY_TEMPLATE = "pipelines/templates/databricks-deploy-mi.yml"   # added by scaffold(), not a migration target
+
+
+def object_status(root, item):
+    """Pending (the converter would still change it) > Manual (only blocking manual work left) >
+    Completed (converted: variable references in place) > Not impacted (never had identities)."""
+    if Path(item["file"]).as_posix() == DEPLOY_TEMPLATE:   # the tool's own template must not count as progress
+        return dict(status="Not impacted", todo=[], manual=[])
+    text = object_text(root, item)
+    todo = [x for x in pending_changes(root, item, text) if not x.startswith("MANUAL")]
+    manual = [title for title, _ in manual_guidance(text, item["type"], blocking_only=True)]
+    status = ("Pending" if todo else "Manual" if manual else
+              "Completed" if MI_MARKERS.search(text) else "Not impacted")
+    return dict(status=status, todo=todo, manual=manual)
 
 
 BUNDLE_VAR_DECL = "".join(f"  {v}:\n    description: {lbl} (secret, set from ADO variable group)\n"
@@ -967,7 +1058,7 @@ def scaffold(root, selected):
                     f.write_text(json.dumps(d, indent=4) + "\n")
                     out.append((str(f.relative_to(root)), "-", "added empty ADF global parameter notification_group"))
                 break
-    tpl = Path(root, "pipelines/templates/databricks-deploy-mi.yml")
+    tpl = Path(root, DEPLOY_TEMPLATE)
     tpl.parent.mkdir(parents=True, exist_ok=True); tpl.write_text(PIPELINE_TEMPLATE)
     out.append((str(tpl.relative_to(root)), "-", "CI template mapping secret variables"))
     return out
