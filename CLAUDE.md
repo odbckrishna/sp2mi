@@ -9,7 +9,8 @@ DevOps repo from service principals / personal accounts to managed identity and 
 ## Hard rules (compliance)
 - Never write a real managed identity ID, group email, user email or secret into any repo file,
   payload, log or prompt. Use variable references only. The commit guard in `cmd_convert` enforces this; keep it.
-- Sign-in is Entra ID via `DefaultAzureCredential`. Do not add PAT support.
+- Sign-in: managed identity or the user's own Entra ID login (`core.credential()`). No PATs, no SP secrets.
+- Respect the identity include/exclude list (`ALLOWED`, `identities.csv`): excluded identities stay unchanged everywhere. Store only hashes + masked values.
 - Changes go only on a feature branch created from the chosen production branch; never push to main/develop.
 - Convert only objects the user selected. Backup / decommissioned objects are reported, not changed.
 - Validate Databricks jobs against the Jobs API 2.2 schema before commit; abort on any error.
@@ -19,7 +20,9 @@ DevOps repo from service principals / personal accounts to managed identity and 
 - `sp_to_mi/core.py` - discovery, report, conversion, Jobs API validation, payloads, git, ADO variable group. CLI entry.
 - `sp_to_mi/llm.py` - LangChain provider switch (env vars) and prompts. Only masked data goes in.
 - `app.py` - Streamlit UI (themes in `THEMES`).
-- `tests/test_e2e.py` - offline test with a stubbed clone. Run `make test` after every change.
+- `sp_to_mi/demo.py` - sample repo/workspace for `make demo` and the tests; screenshots in docs/screenshots come from it.
+- `tests/` - offline tests. Run `make test` after every change.
+- Tooling: uv (`pyproject.toml`, `uv.lock`). `make lock` after changing dependencies (refreshes requirements.txt).
 
 ## How it connects
 - Managed identity / user sign-in only. Never add service principal secret support (EnvironmentCredential is excluded on purpose).

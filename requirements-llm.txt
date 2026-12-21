@@ -1,6 +1,0 @@
-# Only when an LLM is available. Install the one provider you use.
-langchain-core>=0.3
-langchain-anthropic>=0.3      # LLM_PROVIDER=anthropic
-langchain-openai>=0.3         # LLM_PROVIDER=openai / azure_openai
-# langchain-ollama>=0.2       # LLM_PROVIDER=ollama (local model, no internet)
-# databricks-langchain>=0.4   # LLM_PROVIDER=databricks (model serving, works in Databricks Apps)

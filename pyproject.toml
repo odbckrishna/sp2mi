@@ -1,0 +1,40 @@
+[project]
+name = "sp-to-mi"
+version = "0.1.0"
+description = "SP to MI conversion: move ADF, CI/CD and Databricks workflows from service principals to managed identity"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "azure-identity>=1.17",
+    "requests>=2.31",
+    "PyYAML>=6.0",
+    "streamlit>=1.46",
+    "pandas>=2.0",
+    "python-dotenv>=1.0",
+    "databricks-sdk>=0.40",
+]
+
+[project.optional-dependencies]
+# AI is optional. Install one: uv sync --extra anthropic   (or openai / azure / ollama / databricks)
+anthropic = ["langchain-core>=0.3", "langchain-anthropic>=0.3"]
+openai = ["langchain-core>=0.3", "langchain-openai>=0.3"]
+azure = ["langchain-core>=0.3", "langchain-openai>=0.3"]
+ollama = ["langchain-core>=0.3", "langchain-ollama>=0.2"]
+databricks = ["langchain-core>=0.3", "databricks-langchain>=0.4"]
+
+[project.scripts]
+sp2mi = "sp_to_mi.core:main"          # sp2mi inventory ... / sp2mi convert ...
+sp2mi-access = "sp_to_mi.access:main" # access needed + live check
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["sp_to_mi"]
+
+[tool.uv]
+default-groups = ["dev"]

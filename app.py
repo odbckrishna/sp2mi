@@ -12,7 +12,15 @@ import yaml
 
 from sp_to_mi import access, core, llm
 
+DEMO = os.getenv("SP2MI_DEMO") == "1"
+if DEMO:
+    from sp_to_mi import demo
+    demo.enable()
+
 CFG = yaml.safe_load(open("config.yaml")) if os.path.exists("config.yaml") else {}
+if DEMO:
+    CFG = {**CFG, "azure_devops": {"org": "contoso", "project": "DataPlatform", "repo": "adf-databricks", "branch": "main"},
+           "databricks": {"profile": "demo", "host": "https://adb-demo.azuredatabricks.net"}}
 UI = CFG.get("ui", {})
 IN_APP = core.in_databricks_app()
 # Writable folder for outputs: local folder, or /tmp inside Databricks Apps
@@ -34,6 +42,7 @@ st.markdown(f"""<style>
  .stApp {{ background:{T['bg']}; color:{T['text']}; }}
  section[data-testid="stSidebar"] {{ background:{T['panel']}; }}
  .stButton>button {{ background:{T['primary']}; color:white; border:0; border-radius:6px; }}
+ .stButton>button:disabled {{ background:{T['panel']}; color:#6b7280; border:1px solid #d1d5db; }}
  .kpi {{ background:{T['panel']}; border-left:4px solid {T['primary']}; padding:12px 16px; border-radius:6px; }}
  .kpi b {{ font-size:1.6rem; display:block; }}
  h1, h2, h3 {{ color:{T['text']}; }}
@@ -41,6 +50,8 @@ st.markdown(f"""<style>
 
 st.title(UI.get("title", "SP to MI conversion"))
 st.caption("Service principal → managed identity for ADF, CI/CD and Databricks workflows")
+if DEMO:
+    st.info("Demo mode: sample repo and sample workspace on your machine. Nothing connects to Azure.")
 
 ado = CFG.get("azure_devops", {})
 dbx = CFG.get("databricks", {})
@@ -77,12 +88,13 @@ def capture(fn, *args):
         return None, buf.getvalue(), f"{type(e).__name__}: {e}"
 
 
-tab_acc, tab_inv, tab_conv, tab_ai = st.tabs(["0 · Access", "1 · Inventory & report", "2 · Select & convert", "3 · AI review"])
+tab_acc, tab_inv, tab_ids, tab_conv, tab_ai = st.tabs(
+    ["0 · Access", "1 · Inventory & report", "2 · Identities (include / exclude)", "3 · Select & convert", "4 · AI review"])
 
 with tab_acc:
     st.subheader("Access you need")
     st.dataframe(pd.DataFrame(access.REQUIREMENTS, columns=["Area", "Access", "Why", "Granted by", "Needed for"]),
-                 hide_index=True, use_container_width=True)
+                 hide_index=True, width="stretch")
     st.subheader("Check my access")
     st.caption("Uses your az login and your Databricks CLI profile. Nothing is changed.")
     mi_chk = st.text_input("Managed identity application ID (optional, to check it exists in Databricks)", type="password")
@@ -90,7 +102,7 @@ with tab_acc:
         res = access.check(org, project, repo, branch, mi_chk or None)
         icon = {True: "✅", False: "❌", None: "⚠️"}
         st.dataframe(pd.DataFrame([(icon[ok], n, d) for n, ok, d in res], columns=["", "Check", "Detail"]),
-                     hide_index=True, use_container_width=True)
+                     hide_index=True, width="stretch")
 
 with tab_inv:
     if st.button("Run inventory", disabled=not (org and project and repo and branch)):
@@ -98,6 +110,7 @@ with tab_inv:
         if err: st.error(err)
         if res:
             st.session_state.rows, st.session_state.report = res
+            st.session_state.idents = pd.read_csv(P("identities.csv"), dtype=str).fillna("")
     rows = st.session_state.get("rows")
     if rows:
         df = pd.DataFrame(rows)
@@ -112,6 +125,32 @@ with tab_inv:
         st.download_button("Download inventory.csv", open(P("inventory.csv"), "rb"), "inventory.csv")
         st.download_button("Download report", st.session_state.report, "inventory_report.md")
 
+with tab_ids:
+    ids = st.session_state.get("idents")
+    if ids is None:
+        st.info("Run the inventory first.")
+    else:
+        st.caption("Every service principal app ID and email found in the repo (masked). Untick an identity to "
+                   "exclude it: it stays unchanged in every file. Only ticked identities are converted.")
+        c1, c2, c3 = st.columns(3)
+        kinds = c1.multiselect("Kind", sorted(ids.kind.unique()))
+        if c2.button("Include all"): st.session_state.id_default = True
+        if c3.button("Exclude all"): st.session_state.id_default = False
+        view = ids if not kinds else ids[ids.kind.isin(kinds)]
+        view = view.assign(convert=view.convert.ne("N") & st.session_state.get("id_default", True))
+        ed = st.data_editor(view[["convert", "identity", "kind", "occurrences", "files", "key"]], hide_index=True,
+                            width="stretch", disabled=["identity", "kind", "occurrences", "files", "key"],
+                            column_config={"convert": st.column_config.CheckboxColumn("include")})
+        extra = st.text_input("Exclude another service principal app ID or email (hidden, stored only as a hash)",
+                              type="password")
+        excluded = set(ed.loc[~ed.convert, "key"]) | set(ids.loc[ids.convert.eq("N"), "key"]) - set(ed.loc[ed.convert, "key"])
+        if extra:
+            excluded.add(core.ident_key(extra))
+        st.session_state.allowed_keys = sorted(set(ids.key) - excluded)
+        st.write(f"**Included:** {len(st.session_state.allowed_keys)}   **Excluded:** {len(excluded)}")
+        out = ids.assign(convert=ids.key.map(lambda k: "N" if k in excluded else "Y"))
+        st.download_button("Save list (identities.csv)", out.to_csv(index=False), "identities.csv")
+
 with tab_conv:
     rows = st.session_state.get("rows")
     if not rows:
@@ -125,9 +164,10 @@ with tab_conv:
         if f_type: v = v[v.type.isin(f_type)]
         if only_cand: v = v[v.mi_candidate == "Y"]
         if hide_old: v = v[~v.status_hint.str.contains("backup|paused|not used|not in repo")]
-        v.insert(0, "select", False)
+        sel_all = st.checkbox("Select all shown", False)
+        v.insert(0, "select", sel_all)
         edited = st.data_editor(v[["select", "no", "type", "name", "identity_issues", "status_hint", "file", "id"]],
-                                hide_index=True, use_container_width=True,
+                                hide_index=True, width="stretch",
                                 disabled=["no", "type", "name", "identity_issues", "status_hint", "file", "id"])
         picked = edited[edited.select]["id"].tolist()
         st.write(f"**Selected:** {len(picked)} object(s)")
@@ -145,7 +185,8 @@ with tab_conv:
         if st.button("Validate & convert selected", disabled=not (picked and mi and ng and ag and fb)):
             os.environ.update(MI_APPLICATION_ID=mi, NOTIFICATION_GROUP=ng, DBX_ACCESS_GROUP=ag)  # process memory only
             res, out, err = capture(core.cmd_convert, ns(
-                selection=None, select=None, select_ids=picked, feature_branch=fb, workdir=P(f"work/{pd.Timestamp.now():%Y%m%d-%H%M%S}"),
+                selection=None, select=None, select_ids=picked, identities=None,
+                allowed_keys=st.session_state.get("allowed_keys"), feature_branch=fb, workdir=P(f"work/{pd.Timestamp.now():%Y%m%d-%H%M%S}"),
                 variable_group=vg, create_variable_group=create_vg, push=push, out=P("change_log.csv"),
                 payload_dir=P("payloads"), yes=True))
             for k in ("MI_APPLICATION_ID", "NOTIFICATION_GROUP", "DBX_ACCESS_GROUP"):

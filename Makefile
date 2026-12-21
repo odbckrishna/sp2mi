@@ -1,50 +1,60 @@
-# SP to MI conversion. Run `make help`.
-PY ?= python3
-VENV = .venv
-BIN = $(VENV)/bin
+# SP to MI conversion. Uses uv (https://docs.astral.sh/uv/). Run `make help`.
 ARGS ?=
+APP ?= sp-to-mi
+WS_PATH ?= /Workspace/Shared/apps/sp-to-mi
+HOST ?=
+PROFILE ?= DEFAULT
+EXTRA ?=
+OFFLINE ?=
+RUN = uv run $(if $(OFFLINE),--no-sync,)
 
 help:            ## Show targets
-	@grep -E '^[a-z-]+:.*##' Makefile | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
+	@grep -E '^[a-z-]+:.*##' Makefile | awk -F':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
 
-venv:            ## Create virtual env and install core deps
-	$(PY) -m venv $(VENV) && $(BIN)/pip install -q -r requirements.txt
+setup:           ## Create .venv and install everything from uv.lock (add EXTRA=anthropic etc. for AI)
+	uv sync $(if $(EXTRA),--extra $(EXTRA),)
 
-llm:             ## Install optional LangChain/LLM deps
-	$(BIN)/pip install -q -r requirements-llm.txt
+lock:            ## Re-resolve dependencies and refresh requirements.txt (for Databricks Apps / pip users)
+	uv lock
+	uv export --no-hashes --no-dev --no-emit-project -o requirements.txt
 
-wheels:          ## Download all wheels for an offline office install
-	$(PY) -m pip download -d wheels -r requirements.txt -r requirements-llm.txt
+wheels:          ## At home: download all wheels for an offline office install
+	uv export --no-hashes --no-dev --no-emit-project -o requirements.txt
+	uv run --with pip python -m pip download -d wheels -r requirements.txt hatchling editables pytest
 
-offline-install: ## Install from ./wheels with no internet
-	$(PY) -m venv $(VENV) && $(BIN)/pip install --no-index --find-links wheels -r requirements.txt
+offline-install: ## In the office: install from ./wheels, no internet. Then use OFFLINE=1, e.g. make ui OFFLINE=1
+	uv venv --clear
+	uv pip install --no-index --find-links wheels -r requirements.txt pytest
+	uv pip install --no-index --find-links wheels --no-deps -e .
 
-login:           ## Sign in: Azure (for Azure DevOps) + Databricks CLI profile: make login HOST=https://adb-... PROFILE=dev
+login:           ## Sign in: make login HOST=https://adb-... PROFILE=dev
 	az login
 	databricks auth login --host $(HOST) -p $(PROFILE)
 
 ui:              ## Start the self-service UI
-	$(BIN)/streamlit run app.py
+	$(RUN) streamlit run app.py
 
-inventory:       ## CLI inventory + report: make inventory ARGS="--org O --project P --repo R --branch main"
-	$(BIN)/python -m sp_to_mi.core inventory $(ARGS)
+demo:            ## Explore the UI with sample data, no Azure needed
+	SP2MI_DEMO=1 $(RUN) streamlit run app.py
 
-convert:         ## CLI convert: make convert ARGS="--org O ... --selection inventory.csv"
-	$(BIN)/python -m sp_to_mi.core convert $(ARGS)
+access:          ## Access needed + live check: make access ARGS="--org O --project P --repo R --branch main"
+	$(RUN) sp2mi-access $(ARGS)
 
-access:          ## What access you need + check what you have: make access ARGS="--org O --project P --repo R --branch main"
-	$(BIN)/python -m sp_to_mi.access $(ARGS)
+inventory:       ## CLI inventory: make inventory ARGS="--org O --project P --repo R --branch main"
+	$(RUN) sp2mi inventory $(ARGS)
 
-test:            ## Offline end-to-end test on a sample repo (no Azure needed)
-	$(BIN)/python tests/test_e2e.py
+convert:         ## CLI convert: make convert ARGS="... --selection inventory.csv --identities identities.csv"
+	$(RUN) sp2mi convert $(ARGS)
 
-APP ?= sp-to-mi
-WS_PATH ?= /Workspace/Shared/apps/sp-to-mi
-deploy-app:      ## Deploy to Databricks Apps: make deploy-app WS_PATH=/Workspace/...
-	databricks sync --exclude-from .gitignore . $(WS_PATH)
-	databricks apps deploy $(APP) --source-code-path $(WS_PATH)
+test:            ## Offline end-to-end tests (no Azure needed)
+	$(RUN) pytest -q
+
+deploy-app:      ## Deploy the UI to Databricks Apps: make deploy-app WS_PATH=/Workspace/... PROFILE=dev
+	uv export --no-hashes --no-dev --no-emit-project -o requirements.txt
+	databricks sync --exclude-from .gitignore . $(WS_PATH) -p $(PROFILE)
+	databricks apps deploy $(APP) --source-code-path $(WS_PATH) -p $(PROFILE)
 
 clean:           ## Remove working copies and outputs
-	rm -rf work payloads inventory.csv inventory_report.md change_log.csv
+	rm -rf work payloads inventory.csv inventory_report.md identities.csv change_log.csv
 
-.PHONY: help venv llm wheels offline-install login ui inventory convert access test deploy-app clean
+.PHONY: help setup lock wheels offline-install login ui demo access inventory convert test deploy-app clean

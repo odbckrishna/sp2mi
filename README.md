@@ -4,23 +4,82 @@ Moves ADF pipelines, CI/CD pipelines and Databricks workflows from service princ
 accounts to **managed identity** and **groups**, on a feature branch, without ever writing a real
 identity, email or secret into the repo.
 
-Works fully offline from any LLM. AI review is an optional add-on (LangChain), switched on by variables.
+Works fully without an LLM. AI review is an optional add-on (LangChain), switched on by variables.
 
-## Quick start
+![Inventory and report](docs/screenshots/03-inventory-report.png)
+
+## Quick start (uv)
+
+Install [uv](https://docs.astral.sh/uv/) once (`pip install uv`, or `winget install astral-sh.uv` on Windows), then:
 
 ```bash
-make venv          # or: make wheels (at home) -> copy folder -> make offline-install (office)
-az login           # Entra ID sign-in, same as ADF; no PATs
-make ui            # self-service UI at http://localhost:8501
-make test          # offline end-to-end test, no Azure needed
+make setup                                    # uv sync: creates .venv from uv.lock (Python 3.11)
+make demo                                     # explore every page with sample data, no Azure needed
+make login HOST=https://adb-xxx.azuredatabricks.net PROFILE=dev   # az login + Databricks CLI profile
+make ui                                       # the real thing, at http://localhost:8501
+make test                                     # offline end-to-end tests
 ```
 
-CLI instead of UI:
+Without make: `uv sync`, `uv run streamlit run app.py`, `uv run sp2mi --help`, `uv run sp2mi-access --help`, `uv run pytest`.
+
+### Optional AI
+`make setup EXTRA=anthropic` (or `openai`, `azure`, `ollama`, `databricks`), then set `LLM_PROVIDER`,
+`LLM_MODEL`, `LLM_API_KEY` in `.env` (copy `.env.example`). Switching from Claude to Codex/OpenAI is a
+variable change, no code change.
+
+### Office with no internet
+At home: `make wheels` (downloads every wheel into `./wheels`). Copy the whole folder to the office. There:
 
 ```bash
-make inventory ARGS="--org ORG --project PROJ --repo REPO --branch main [--databricks-host https://adb-...]"
-# put Y in the 'convert' column of inventory.csv, then
-make convert ARGS="--org ORG --project PROJ --repo REPO --branch main --selection inventory.csv [--databricks-host ...] [--create-variable-group] [--push]"
+make offline-install          # uv venv + install from ./wheels only
+make ui OFFLINE=1             # every target works with OFFLINE=1 (uv run --no-sync)
+```
+
+### Dependencies
+`pyproject.toml` is the source of truth; `uv.lock` pins exact versions. `make lock` re-resolves and
+refreshes `requirements.txt` (used by Databricks Apps and plain pip).
+
+## Pages
+
+| # | Page | What you do |
+|---|---|---|
+| 0 | **Access** | See every permission needed (Azure DevOps, Databricks, Azure), who grants it, and check what you have. Read-only. |
+| 1 | **Inventory & report** | Scan the production branch you pick (main, develop, ...) and the live workspace. Counts, candidates, backups, workspace-only jobs. |
+| 2 | **Identities (include / exclude)** | Every service principal app ID and email found, masked. Untick to exclude an identity: it stays unchanged in **every** file. |
+| 3 | **Select & convert** | Pick objects, name the feature branch, type the managed identity / groups (hidden), validate and convert. |
+| 4 | **AI review** | Optional: prioritise the inventory, review the change log, draft the PR. |
+
+### 0 · Access
+![Access](docs/screenshots/01-home-access.png)
+![Access check](docs/screenshots/02-access-check.png)
+
+### 1 · Inventory & report
+![Inventory and report](docs/screenshots/03-inventory-report.png)
+
+### 2 · Identities (include / exclude)
+Service principals that belong to other teams or platforms (or anything you don't own) can be excluded
+here. Lists only ever hold a masked value and a one-way hash, never the real ID or email. Save the list
+as `identities.csv` and reuse it from the CLI with `--identities identities.csv`.
+
+![Identities](docs/screenshots/04-identities.png)
+
+### 3 · Select & convert
+![Select](docs/screenshots/05-select-convert.png)
+![Converted](docs/screenshots/06-converted.png)
+
+### 4 · AI review
+![AI review](docs/screenshots/07-ai-review.png)
+
+Screenshots come from `make demo` (sample data). Retake them after UI changes.
+
+## CLI
+
+```bash
+uv run sp2mi-access --org ORG --project PROJ --repo REPO --branch main
+uv run sp2mi inventory --org ORG --project PROJ --repo REPO --branch main      # writes inventory.csv, identities.csv, report
+# inventory.csv: put Y in 'convert' for objects;  identities.csv: put N in 'convert' to exclude an identity
+uv run sp2mi convert --org ORG --project PROJ --repo REPO --branch main \
+    --selection inventory.csv --identities identities.csv [--create-variable-group] [--push]
 ```
 
 ## How it connects (managed identity only, no service principal secrets)
@@ -34,54 +93,39 @@ Recommended: run everything **locally** from VS Code.
 | On a build agent / Azure VM | its managed identity | `SP2MI_AUTH=managed_identity` (+ `SP2MI_MI_CLIENT_ID` for user-assigned) |
 | Inside a Databricks job | Unity Catalog service credential (Access Connector managed identity) | `SP2MI_SERVICE_CREDENTIAL=<name>` |
 
-`make login HOST=https://adb-... PROFILE=dev` does both sign-ins. Pick the profile in the UI sidebar or
-with `DATABRICKS_CONFIG_PROFILE`. Service principal secrets (`AZURE_CLIENT_SECRET`) are deliberately ignored.
-
-The **Access** tab (or `make access ARGS=...`) lists every permission you need in Azure DevOps,
-Databricks and Azure, who grants it, and checks live what you already have.
+Pick the Databricks profile in the UI sidebar or with `DATABRICKS_CONFIG_PROFILE`. Service principal
+secrets (`AZURE_CLIENT_SECRET`) are deliberately ignored.
 
 ### Databricks Apps (optional)
-`make deploy-app` deploys the same UI with `app.yaml`. Databricks API calls use the app's own identity.
-Databricks Apps can't sign in to Azure DevOps with a managed identity today, so use the app for the
-Access and report pages and run inventory/convert locally.
+`make deploy-app WS_PATH=/Workspace/... PROFILE=dev` deploys the same UI with `app.yaml`. Databricks
+API calls use the app's own identity. Databricks Apps can't sign in to Azure DevOps with a managed
+identity today, so use the app for the Access and report pages and run inventory/convert locally.
 
-## Flow
+## What convert does
 
-1. **Inventory & report** - clones the production branch you choose (main, develop, ...) and lists
-   every object: Databricks workflows (bundle YAML and JSON), ADF pipelines that call Databricks, ADF
-   Databricks linked services, CI/CD pipelines. With a workspace URL it also lists jobs that exist only
-   in Databricks (backup / decommission candidates) and each job's last run. The report shows how many
-   objects there are, how many can move from SP / person to managed identity, how many have hardcoded
-   emails, how many need manual work and how many look like backups or unused.
-2. **Select & convert** - you pick objects. You enter the feature branch name, the managed identity
-   application ID, the notification group email and the Databricks access group (hidden). Then it:
-   - takes the current workspace version of each JSON job when a workspace URL is given,
-   - removes read-only fields (job_id, created_time, creator_user_name, run_as_user_name, format),
-   - sets `run_as.service_principal_name`, swaps people for groups in permissions and emails for the
-     notification group, always as **variable references**,
-   - validates against the Databricks Jobs API 2.2 JobSettings schema (unknown fields, task keys and
-     dependencies, run_as, email_notifications, schedule/trigger rules, ACL entries),
-   - writes ready-to-use `reset` / `create` / `permissions` payloads to `./payloads` (outside the repo),
-   - converts ADF Databricks linked services from token to MSI, and ADF emails to a global parameter,
-   - refuses to commit if validation fails or any entered value appears in any file,
-   - commits on the feature branch; pushes only when asked.
-3. **AI review** (optional) - prioritises the inventory, reviews the change log, drafts the PR text.
+- takes the current workspace version of each JSON job when a workspace is connected,
+- removes read-only fields (job_id, created_time, creator_user_name, run_as_user_name, format),
+- sets `run_as.service_principal_name`, swaps people for groups in permissions, old service principal
+  IDs for the managed identity and emails for the notification group, always as **variable references**,
+  and only for identities you included,
+- validates against the Databricks Jobs API 2.2 JobSettings schema, plus `databricks bundle validate`
+  when the CLI is available,
+- writes ready-to-use `reset` / `create` / `permissions` payloads to `./payloads` (outside the repo),
+- converts ADF Databricks linked services from token to MSI, and ADF emails to a global parameter,
+- refuses to commit if validation fails or any entered value appears in any file,
+- commits on the feature branch; pushes only when asked.
 
 ## Where values live
 
 | Thing | In repo | Where the value is |
 |---|---|---|
-| Managed identity app ID | `${var.mi_application_id}` / `__MI_APPLICATION_ID__` | ADO secret variable `MI_APPLICATION_ID` |
+| Managed identity app ID | `${var.mi_application_id}` / `__MI_APPLICATION_ID__` / `$(MI_APPLICATION_ID)` | ADO secret variable `MI_APPLICATION_ID` |
 | Notification group email | `${var.notification_group}` / `$(NOTIFICATION_GROUP)` / ADF global parameter | ADO secret variable `NOTIFICATION_GROUP` |
 | Databricks access group | `${var.dbx_access_group}` / `__DBX_ACCESS_GROUP__` | ADO secret variable `DBX_ACCESS_GROUP` |
+| Excluded identities | hashes + masked values in `identities.csv` (git-ignored) | never stored in clear |
 | LLM API key | never | `.env` (git-ignored) |
 
 `pipelines/templates/databricks-deploy-mi.yml` maps the secret variables into the deployment.
-
-## Switching AI provider (no code change)
-
-Set in `.env`: `LLM_PROVIDER` = `none` | `anthropic` | `openai` | `azure_openai` | `ollama`,
-plus `LLM_MODEL`, `LLM_API_KEY`, `LLM_ENDPOINT`. Then `make llm`.
 
 ## Manual items (flagged, not auto-changed)
 
@@ -92,6 +136,6 @@ service connections (convert to workload identity federation), ADF linked servic
 
 ## Not yet done
 
-- Tested offline on a sample repo only; first real run should be on a non-production project.
-- No apply-to-workspace step yet (payloads are prepared; calling the API is a planned next step).
+- Tested offline on sample data only; first real run should be on a non-production project.
+- No apply-to-workspace step yet (payloads are prepared; applying via the Databricks CLI is next).
 - UI styles are generic (azure, databricks, slate, neutral); match your DDF scan look by editing `THEMES` in `app.py`.

@@ -21,7 +21,8 @@ The tool is `scripts/core.py` (same as `sp_to_mi/core.py` in the project). It ne
    Show the user the report: total objects, MI candidates, SP/person -> MI count, hardcoded emails,
    manual items, backup/unused, workspace-only. Recommend converting active candidates and reviewing
    backup/unused/workspace-only ones for decommission.
-3. **Let the user choose** which objects to convert (row numbers or IDs). Never convert everything by default.
+3. **Identities.** Show identities.csv (masked). Ask which service principals / emails to exclude (other teams, shared platform SPs); set convert=N for those. Pass `--identities identities.csv` to convert.
+4. **Let the user choose** which objects to convert (row numbers or IDs). Never convert everything by default.
 4. **Convert.** The user types the managed identity application ID, notification group and access
    group themselves at the hidden prompts, or sets them as environment variables in their own shell.
    Never ask them to paste these into the chat, and never echo them.

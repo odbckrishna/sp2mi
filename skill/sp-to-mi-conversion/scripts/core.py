@@ -64,6 +64,56 @@ INV_FIELDS = ["no", "id", "type", "name", "file", "identity_issues", "mi_candida
               "in_workspace", "workspace_job_id", "last_run", "convert"]
 
 
+# ------------------------------------------------------------------ identity include / exclude
+GUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+SP_ID_RE = re.compile(r"(service_principal_name|servicePrincipalId|client[_-]?id|ARM_CLIENT_ID|AZURE_CLIENT_ID|"
+                      r"applicationId|application_id)[\"'\s:=]+[\"']?(" + GUID + r")", re.I)
+ALLOWED = None   # None = convert every identity; else set of identity keys (hashes) the user included
+
+
+def ident_key(value):
+    """Stable, non-reversible key for an identity, so lists never hold raw IDs or emails."""
+    import hashlib
+    return hashlib.sha256(value.strip().lower().encode()).hexdigest()[:16]
+
+
+def mask_id(v):
+    return mask(v) if "@" in v else f"{v[:4]}…{v[-4:]}"
+
+
+def allowed(value):
+    return ALLOWED is None or ident_key(value) in ALLOWED
+
+
+def load_identity_filter(path):
+    """identities.csv from inventory: rows with convert=N are excluded, everything else included."""
+    global ALLOWED
+    with open(path) as f:
+        rows = list(csv.DictReader(f))
+    ALLOWED = {r["key"] for r in rows if r.get("convert", "Y").strip().upper() not in ("N", "NO")}
+    return len(rows) - len(ALLOWED)
+
+
+def collect_identities(root):
+    """Every service principal app ID and email found in the repo (not personal /Users paths)."""
+    found = {}
+    for p in Path(root).rglob("*"):
+        if ".git" in p.parts or not p.is_file() or p.suffix.lower() not in (".json", ".yml", ".yaml", ".py", ".sql", ".tf", ".ps1", ".sh"):
+            continue
+        rel, text = str(p.relative_to(root)), p.read_text(encoding="utf-8", errors="ignore")
+        hits = [(m.group(2), "service principal (app ID)") for m in SP_ID_RE.finditer(text)]
+        hits += [(e, "email") for e in EMAIL_SUB_RE.findall(text)]
+        for v, kind in hits:
+            k = ident_key(v)
+            d = found.setdefault(k, dict(key=k, identity=mask_id(v), kind=kind, occurrences=0, files=set()))
+            d["occurrences"] += 1; d["files"].add(rel)
+    rows = sorted(found.values(), key=lambda d: (d["kind"], -d["occurrences"]))
+    for d in rows:
+        d["files"] = "; ".join(sorted(d["files"]))
+        d["convert"] = "Y"
+    return rows
+
+
 def mask(e):
     u, _, d = e.partition("@")
     return f"{u[:1]}***@{d}"
@@ -408,6 +458,12 @@ def cmd_inventory(a):
         print(f"Cloning {a.repo} @ {a.branch} ...")
         clone(a.org, a.project, a.repo, a.branch, dest)
         items = discover(dest)
+        idents = collect_identities(dest)
+    ident_out = getattr(a, "identities_out", None) or os.path.join(os.path.dirname(os.path.abspath(a.out)), "identities.csv")
+    with open(ident_out, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["key", "identity", "kind", "occurrences", "files", "convert"])
+        w.writeheader(); w.writerows(idents)
+    a.identity_count = (len(idents), sum(1 for i in idents if i["kind"].startswith("service")))
     a.databricks_host = a.databricks_host or default_dbx_host()
     ws = workspace_jobs(a.databricks_host.rstrip("/")) if a.databricks_host else None
     rows = []
@@ -443,6 +499,7 @@ def cmd_inventory(a):
     Path(a.report).write_text(report)
     print("\n" + report)
     print(f"Inventory: {a.out}   Report: {a.report}\nPut Y in the 'convert' column for what to convert.")
+    print(f"Identities: {ident_out}  (set convert=N to exclude an identity from every file)")
     return rows, report
 
 
@@ -472,6 +529,9 @@ def build_report(rows, a):
          (f"   Workspace: {a.databricks_host}" if getattr(a, "databricks_host", None) else "   Workspace: not compared"),
          "",
          f"- Objects found: {len(rows)}",
+         *([f"- Identities found: {a.identity_count[0]} ({a.identity_count[1]} service principal IDs, "
+            f"{a.identity_count[0] - a.identity_count[1]} emails) - include/exclude in identities.csv"]
+           if getattr(a, "identity_count", None) else []),
          f"- Need changes (MI candidates): {n(lambda r: r['mi_candidate'] == 'Y')}",
          f"  - Service principal / person identity -> managed identity: {n(lambda r: any(k in r['identity_issues'] for k in SP_ISSUES))}",
          f"  - Hardcoded emails -> group variable: {n(lambda r: 'email' in r['identity_issues'])}",
@@ -502,17 +562,36 @@ def ref(kind, var):
 
 
 def rewrite_text(text, kind):
-    log = []
+    log, cnt = [], {"run_as": 0, "perm": 0, "email": 0, "sp": 0, "skipped": 0}
+
+    def sub(pattern, repl, value_group, counter):
+        def f(m):
+            if allowed(m.group(value_group)):
+                cnt[counter] += 1
+                return m.expand(repl)
+            cnt["skipped"] += 1
+            return m.group(0)
+        return re.sub(pattern, f, text)
+
     if kind in ("bundle", "jobjson"):
         mi, grp = ref(kind, "mi_application_id"), ref(kind, "dbx_access_group")
-        text, a = re.subn(r'("run_as"\s*:\s*\{\s*)"user_name"\s*:\s*"[^"]*"', rf'\1"service_principal_name": "{mi}"', text)
-        text, b = re.subn(r'(run_as:\s*\n\s+)user_name:\s*\S+', rf'\1service_principal_name: {mi}', text)
-        if a + b: log.append("run_as person -> managed identity variable")
-        text, c = re.subn(r'"user_name"\s*:\s*"[^"]*@[^"]*"', f'"group_name": "{grp}"', text)
-        text, d = re.subn(r'\buser_name:\s*\S+@\S+', f'group_name: {grp}', text)
-        if c + d: log.append(f"{c + d} user permission(s) -> access group variable")
-    text, e = EMAIL_SUB_RE.subn(ref(kind, "notification_group"), text)
-    if e: log.append(f"{e} email(s) -> notification group variable")
+        text = sub(r'("run_as"\s*:\s*\{\s*)"(?:user_name|service_principal_name)"\s*:\s*"([^"$_][^"]*)"',
+                   rf'\1"service_principal_name": "{mi}"', 2, "run_as")
+        text = sub(r'(run_as:\s*\n\s+)(?:user_name|service_principal_name):\s*([^\s$_]\S*)',
+                   rf'\1service_principal_name: {mi}', 2, "run_as")
+        text = sub(r'"user_name"\s*:\s*"([^"]*@[^"]*)"', f'"group_name": "{grp}"', 1, "perm")
+        text = sub(r'\buser_name:\s*(\S+@\S+)', f'group_name: {grp}', 1, "perm")
+        text = sub(r'(\bservice_principal_name:\s*)(' + GUID + ')', rf'\1{mi}', 2, "sp")
+        text = sub(r'("service_principal_name"\s*:\s*")(' + GUID + ')', rf'\1{mi}', 2, "sp")
+    if kind == "pipeline":
+        text = sub(r'((?:ARM_CLIENT_ID|AZURE_CLIENT_ID|servicePrincipalId|client[_-]?id)["\'\s:=]+["\']?)(' + GUID + ')',
+                   rf'\1{ref(kind, "mi_application_id")}', 2, "sp")
+    text = sub(r'(' + EMAIL_SUB_RE.pattern + ')', ref(kind, "notification_group"), 1, "email")
+    if cnt["run_as"]: log.append("run_as -> managed identity variable")
+    if cnt["perm"]: log.append(f"{cnt['perm']} user permission(s) -> access group variable")
+    if cnt["sp"]: log.append(f"{cnt['sp']} service principal ID(s) -> managed identity variable")
+    if cnt["email"]: log.append(f"{cnt['email']} email(s) -> notification group variable")
+    if cnt["skipped"]: log.append(f"{cnt['skipped']} excluded identity occurrence(s) left unchanged")
     return text, log
 
 
@@ -536,17 +615,22 @@ def convert_settings(s, acl):
     log, mi = [], ref("jobjson", "mi_application_id")
     grp, notif = ref("jobjson", "dbx_access_group"), ref("jobjson", "notification_group")
     ra = s.get("run_as") or {}
-    if ra.get("user_name") or not ra:
+    who = ra.get("user_name") or ra.get("service_principal_name")
+    if not ra or (who and not who.startswith("__") and allowed(who)):
         s["run_as"] = {"service_principal_name": mi}
         log.append("run_as -> managed identity variable" + ("" if ra else " (was creator by default)"))
+    elif who and not allowed(who):
+        log.append("run_as identity excluded - left unchanged")
 
     def fix_emails(en, where):
         n = 0
         for k in [k for k in en if k != "no_alert_for_skipped_runs"]:
             if isinstance(en[k], list):
                 old = en[k]
-                en[k] = [notif] if any(EMAIL_RE.fullmatch(str(x)) for x in old) else old
-                n += sum(1 for x in old if EMAIL_RE.fullmatch(str(x)))
+                conv = [x for x in old if EMAIL_RE.fullmatch(str(x)) and allowed(str(x))]
+                keep = [x for x in old if x not in conv]
+                en[k] = keep + ([notif] if conv and notif not in keep else [])
+                n += len(conv)
         if n: log.append(f"{n} email(s) in {where} -> notification group variable")
 
     if isinstance(s.get("email_notifications"), dict):
@@ -557,7 +641,13 @@ def convert_settings(s, acl):
     new_acl, seen = [], set()
     for e in acl:
         e = {k: v for k, v in e.items() if k in ACL_PRINCIPALS | {"permission_level"}}
-        if "user_name" in e and e.get("permission_level") != "IS_OWNER":
+        principal = e.get("user_name") or e.get("service_principal_name")
+        if principal and not principal.startswith("__") and not allowed(principal):
+            log.append("excluded identity permission left unchanged")
+        elif "service_principal_name" in e and re.fullmatch(GUID, e["service_principal_name"]):
+            e = {"service_principal_name": mi, "permission_level": e.get("permission_level", "CAN_VIEW")}
+            log.append("service principal permission -> managed identity")
+        elif "user_name" in e and e.get("permission_level") != "IS_OWNER":
             e = {"group_name": grp, "permission_level": e.get("permission_level", "CAN_VIEW")}
             log.append("user permission -> access group variable")
         elif "user_name" in e and e.get("permission_level") == "IS_OWNER":
@@ -590,7 +680,7 @@ def validate_job(s, acl, label):
     if ra is not None:
         if not isinstance(ra, dict) or len(set(ra) & RUN_AS_FIELDS) != 1 or set(ra) - RUN_AS_FIELDS:
             err.append("run_as must have exactly one of user_name / service_principal_name / group_name")
-        elif "user_name" in ra:
+        elif "user_name" in ra and allowed(ra["user_name"]):
             err.append("run_as is still a person")
     en = s.get("email_notifications")
     if en is not None:
@@ -600,7 +690,7 @@ def validate_job(s, acl, label):
             for k, v in en.items():
                 if k != "no_alert_for_skipped_runs" and not isinstance(v, list):
                     err.append(f"email_notifications.{k} must be a list")
-                elif k != "no_alert_for_skipped_runs" and any(EMAIL_RE.fullmatch(str(x)) for x in v):
+                elif k != "no_alert_for_skipped_runs" and any(EMAIL_RE.fullmatch(str(x)) and allowed(str(x)) for x in v):
                     err.append(f"email_notifications.{k} still has a personal email")
     if sum(1 for k in ("schedule", "trigger", "continuous") if s.get(k)) > 1:
         err.append("only one of schedule / trigger / continuous may be set")
@@ -610,7 +700,7 @@ def validate_job(s, acl, label):
     for e in acl:
         if len(set(e) & ACL_PRINCIPALS) != 1: err.append(f"ACL entry needs exactly one principal: {e}")
         if e.get("permission_level") not in ACL_LEVELS: err.append(f"ACL invalid permission_level: {e}")
-        if "user_name" in e: err.append("ACL still grants a person")
+        if "user_name" in e and allowed(e["user_name"]): err.append("ACL still grants a person")
         owners += e.get("permission_level") == "IS_OWNER"
     if owners > 1: err.append("more than one IS_OWNER")
     return [f"{label}: {x}" for x in err]
@@ -695,7 +785,7 @@ def convert_item(root, item, ctx):
     elif kind_id == "CI_PIPELINE":
         text, log = rewrite_text(text, "pipeline")
     elif kind_id == "ADF_PIPELINE":
-        text, n = EMAIL_SUB_RE.subn(ref("adf", "notification_group"), text)
+        text, n = EMAIL_SUB_RE.subn(lambda m: ref("adf", "notification_group") if allowed(m.group(0)) else m.group(0), text)
         if n: log.append(f"{n} email(s) -> ADF global parameter notification_group")
     elif kind_id == "ADF_LINKED_SERVICE":
         d = json.loads(text); tp = d["properties"]["typeProperties"]
@@ -800,7 +890,7 @@ def secret_value(env):
 def bundle_validate(dest, chosen):
     """Extra check with 'databricks bundle validate' (local CLI) using dummy values, never real ones."""
     if not (any(i["id"].startswith("DBX_BUNDLE_JOB") for i in chosen) and Path(dest, "databricks.yml").exists()
-            and dbx_mode() == "cli"):
+            and dbx_mode() == "cli" and shutil.which("databricks")):
         return []
     dummy = {"mi_application_id": "00000000-0000-0000-0000-000000000000",
              "notification_group": "placeholder@example.com", "dbx_access_group": "placeholder-group"}
@@ -838,6 +928,7 @@ def create_variable_group(org, project, name, values):
 
 
 def cmd_convert(a):
+    global ALLOWED
     dest = os.path.join(a.workdir, a.repo)
     if os.path.exists(dest):
         sys.exit(f"{dest} already exists; remove it or use another --workdir")
@@ -856,6 +947,13 @@ def cmd_convert(a):
     for i, it in enumerate(items, 1):
         it.update(no=i, identity_issues="; ".join(it["iss"]) or "none")
 
+    ALLOWED = None
+    if getattr(a, "identities", None):
+        n = load_identity_filter(a.identities)
+        print(f"Identity filter: {n} identity(ies) excluded - left unchanged in every file")
+    elif getattr(a, "allowed_keys", None) is not None:      # from the UI
+        ALLOWED = set(a.allowed_keys)
+        print(f"Identity filter: {len(a.allowed_keys)} identity(ies) included, the rest left unchanged")
     if getattr(a, "select_ids", None):          # used by the UI: stable IDs, not row numbers
         chosen = [i for i in items if i["id"] in set(a.select_ids)]
     elif a.selection:
@@ -939,6 +1037,7 @@ def main():
     inv.add_argument("--report", default="inventory_report.md")
     cv = sub.choices["convert"]
     cv.add_argument("--selection", help="inventory.csv with Y in the 'convert' column")
+    cv.add_argument("--identities", help="identities.csv from inventory; convert=N excludes that identity everywhere")
     cv.add_argument("--select", help="Numbers from the list, e.g. 1,3,5-8")
     cv.add_argument("--feature-branch"); cv.add_argument("--workdir", default="./work")
     cv.add_argument("--variable-group", default="dbx-managed-identity")

@@ -6,51 +6,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sp_to_mi import core  # noqa: E402
 
-SAMPLE = {
-    "databricks.yml": "bundle:\n  name: demo\ninclude:\n  - resources/*.yml\n",
-    "resources/jobs.yml": """resources:
-  jobs:
-    etl:
-      name: sales_etl
-      run_as:
-        user_name: john.smith@contoso.com
-      email_notifications:
-        on_failure:
-          - john.smith@contoso.com
-      schedule:
-        quartz_cron_expression: "0 0 2 * * ?"
-        timezone_id: UTC
-      permissions:
-        - user_name: jane.doe@contoso.com
-          level: CAN_MANAGE
-      tasks:
-        - task_key: t1
-          notebook_task:
-            notebook_path: /Users/john.smith@contoso.com/etl
-    etl_backup:
-      name: sales_etl_backup
-      run_as:
-        user_name: john.smith@contoso.com
-      tasks:
-        - task_key: t1
-          notebook_task:
-            notebook_path: /Shared/etl
-""",
-    "databricks/jobs/finance.json": json.dumps({
-        "job_id": 123, "created_time": 1, "creator_user_name": "a.b@contoso.com",
-        "settings": {"name": "finance_daily", "format": "MULTI_TASK",
-                     "email_notifications": {"on_failure": ["a.b@contoso.com"]},
-                     "tasks": [{"task_key": "a", "notebook_task": {"notebook_path": "/Shared/x"}}],
-                     "access_control_list": [{"user_name": "a.b@contoso.com", "permission_level": "IS_OWNER"}]}}),
-    "pipeline/pl_sales.json": json.dumps({"name": "pl_sales", "properties": {"activities": [
-        {"name": "nb", "type": "DatabricksNotebook", "linkedServiceName": {"referenceName": "ls_dbx"}},
-        {"name": "mail", "type": "WebActivity", "typeProperties": {"body": {"to": "ops@contoso.com"}}}]}}),
-    "linkedService/ls_dbx.json": json.dumps({"name": "ls_dbx", "properties": {"type": "AzureDatabricks",
-        "typeProperties": {"domain": "https://adb-1.azuredatabricks.net", "accessToken": {"type": "AzureKeyVaultSecret"},
-                           "workspaceResourceId": "/subscriptions/x/rg/w"}}}),
-    "factory/adf.json": json.dumps({"name": "adf", "type": "Microsoft.DataFactory/factories", "properties": {"globalParameters": {}}}),
-    "azure-pipelines.yml": "trigger: none\nsteps:\n  - script: echo notify ops.person@contoso.com\n",
-}
+from sp_to_mi.demo import SAMPLE  # noqa: E402
+
 SECRETS = dict(MI_APPLICATION_ID="11111111-2222-3333-4444-555555555555",
                NOTIFICATION_GROUP="dataops@contoso.com", DBX_ACCESS_GROUP="dbx-admins")
 
@@ -81,9 +38,18 @@ def main():
     with open("inventory.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=rows[0].keys()); w.writeheader(); w.writerows(rows)
 
+    # exclude one identity everywhere: jane.doe stays untouched
+    idrows = list(csv.DictReader(open("identities.csv")))
+    assert idrows and all("@" not in r["key"] for r in idrows)
+    jane = core.ident_key("jane.doe@contoso.com")
+    for r in idrows:
+        if r["key"] == jane: r["convert"] = "N"
+    with open("identities.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=idrows[0].keys()); w.writeheader(); w.writerows(idrows)
+
     os.environ.update(SECRETS)
     sys.argv = ["x", "convert", "--org", "o", "--project", "p", "--repo", "R", "--branch", "main",
-                "--selection", "inventory.csv", "--feature-branch", "mi-test", "--yes", "--push"]
+                "--selection", "inventory.csv", "--identities", "identities.csv", "--feature-branch", "mi-test", "--yes", "--push"]
     core.main()
 
     repo = tmp / "work" / "R"
@@ -91,6 +57,8 @@ def main():
     assert "service_principal_name: ${var.mi_application_id}" in jobs
     assert "/Users/john.smith@contoso.com/etl" in jobs, "personal path must not be rewritten"
     assert jobs.count("user_name: john.smith@contoso.com") == 1, "unselected backup job must stay untouched"
+    assert "user_name: jane.doe@contoso.com" in jobs, "excluded identity must stay unchanged"
+    assert "service_principal_name: ${var.mi_application_id}" in jobs
     fin = json.loads((repo / "databricks/jobs/finance.json").read_text())
     assert fin["run_as"] == {"service_principal_name": "__MI_APPLICATION_ID__"} and "job_id" not in fin
     assert json.loads((repo / "linkedService/ls_dbx.json").read_text())["properties"]["typeProperties"]["authentication"] == "MSI"
