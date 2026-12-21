@@ -114,7 +114,7 @@ secrets (`AZURE_CLIENT_SECRET`) are deliberately ignored.
 ### Databricks Apps (optional)
 `make deploy-app WS_PATH=/Workspace/... PROFILE=dev` deploys the same UI with `app.yaml`. Databricks
 API calls use the app's own identity. Databricks Apps can't sign in to Azure DevOps with a managed
-identity today, so use the app for the Access and report pages and run inventory/convert locally.
+identity today, so use the app for the Prerequisites and report pages and run inventory/convert locally.
 
 ## What convert does
 

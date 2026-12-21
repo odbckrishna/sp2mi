@@ -29,7 +29,7 @@ DevOps repo from service principals / personal accounts to managed identity and 
 - Local (primary): Azure DevOps via `az login`; Databricks via the Databricks CLI (`dbx_cli`, `dbx_get` use
   `databricks api get` with the chosen profile). `SP2MI_DBX_MODE=cli|rest`, `SP2MI_REPO_MODE=git|rest`.
 - Build agent/VM: `SP2MI_AUTH=managed_identity`. Databricks job: `SP2MI_AUTH=service_credential` + UC service credential.
-- Databricks Apps: UI + Access + reports only (no MI path from Apps to Azure DevOps yet).
+- Databricks Apps: UI + Prerequisites + reports only (no MI path from Apps to Azure DevOps yet).
 - `sp_to_mi/access.py`: prerequisites (REQUIREMENTS with scope + stage), read-only live checks, readiness gate used by the UI, access request export.
 
 ## Planned next steps
