@@ -1,0 +1,37 @@
+# Look & feel. Light / dark: the app's ⋮ menu -> Settings -> Theme (System, Light or Dark).
+[client]
+toolbarMode = "minimal"
+showSidebarNavigation = false
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "dark"
+font = "sans-serif"
+baseRadius = "medium"
+showSidebarBorder = true
+
+[theme.dark]
+primaryColor = "#6366F1"
+backgroundColor = "#0B1020"
+secondaryBackgroundColor = "#172238"
+textColor = "#E6EAF2"
+borderColor = "#243252"
+dataframeHeaderBackgroundColor = "#172238"
+dataframeBorderColor = "#243252"
+
+[theme.dark.sidebar]
+backgroundColor = "#111A2E"
+
+[theme.light]
+primaryColor = "#6366F1"
+backgroundColor = "#F5F6FA"
+secondaryBackgroundColor = "#F1F3F9"
+textColor = "#0F172A"
+borderColor = "#E3E7F0"
+dataframeHeaderBackgroundColor = "#F1F3F9"
+dataframeBorderColor = "#E3E7F0"
+
+[theme.light.sidebar]
+backgroundColor = "#FFFFFF"

@@ -87,6 +87,15 @@ as `identities.csv` and reuse it from the CLI with `--identities identities.csv`
 
 Screenshots come from `make demo` (sample data). Retake them after UI changes.
 
+## Appearance
+
+- **Light or dark**: the app's ⋮ menu → Settings → Theme (System / Light / Dark). Dark is the default.
+- **Accent**: sidebar → Appearance → Indigo, Teal, Copper or Graphite (default in `config.yaml` → `ui.accent`).
+- Design system lives in `sp_to_mi/ui.py` (colour tokens, header, progress track, cards, badges, tables);
+  base colours for both modes are in `.streamlit/config.toml`. No web fonts or external assets are loaded.
+
+![Light theme](docs/screenshots/00-light-theme.png)
+
 ## CLI
 
 ```bash
@@ -153,4 +162,3 @@ service connections (convert to workload identity federation), ADF linked servic
 
 - Tested offline on sample data only; first real run should be on a non-production project.
 - No apply-to-workspace step yet (payloads are prepared; applying via the Databricks CLI is next).
-- UI styles are generic (azure, databricks, slate, neutral); match your DDF scan look by editing `THEMES` in `app.py`.

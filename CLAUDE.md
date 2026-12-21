@@ -19,7 +19,7 @@ DevOps repo from service principals / personal accounts to managed identity and 
 ## Layout
 - `sp_to_mi/core.py` - discovery, report, conversion, Jobs API validation, payloads, git, ADO variable group. CLI entry.
 - `sp_to_mi/llm.py` - LangChain provider switch (env vars) and prompts. Only masked data goes in.
-- `app.py` - Streamlit UI (themes in `THEMES`).
+- `app.py` - Streamlit UI. `sp_to_mi/ui.py` - design system (tokens, components). `.streamlit/config.toml` - light/dark base.
 - `sp_to_mi/demo.py` - sample repo/workspace for `make demo` and the tests; screenshots in docs/screenshots come from it.
 - `tests/` - offline tests. Run `make test` after every change.
 - Tooling: uv (`pyproject.toml`, `uv.lock`). `make lock` after changing dependencies (refreshes requirements.txt).
@@ -35,7 +35,7 @@ DevOps repo from service principals / personal accounts to managed identity and 
 ## Planned next steps
 1. Apply step via Databricks CLI (`databricks jobs reset --json @payloads/x.reset.json`, `databricks permissions set jobs ...`): call `/api/2.2/jobs/reset` and `/api/2.0/permissions/jobs/{id}` from `./payloads`
    with variable tokens resolved from the ADO variable group (dry-run first).
-2. Match the UI style to the team's DDF scan tool.
+2. Keep refining the UI in `sp_to_mi/ui.py`; keep tab labels constant (changing them resets the selected tab).
 3. Auto-fix for Spark OAuth configs -> Unity Catalog external locations.
 4. Run `databricks bundle validate` in CI on the feature branch.
 

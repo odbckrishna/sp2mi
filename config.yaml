@@ -10,7 +10,7 @@ databricks:
 variable_group: dbx-managed-identity
 ui:
   title: SP to MI conversion
-  theme: ""          # azure | databricks | slate | neutral; empty = databricks in Databricks Apps, azure locally
+  accent: Indigo     # Indigo | Teal | Copper | Graphite  (light/dark: app menu -> Settings)
 llm:
   provider: none     # none | databricks | anthropic | openai | azure_openai | ollama
   model: ""          # e.g. claude-opus-5-5, gpt-5-codex, <azure deployment>, llama3
