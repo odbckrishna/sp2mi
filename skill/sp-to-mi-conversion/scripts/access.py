@@ -23,7 +23,7 @@ BLOCKING_STAGES = ("setup", "inventory", "convert")
 REQUIREMENTS = [
     ("python", "Installation", "Python 3.10+", "runs the tool", "install Python / uv python install 3.11", ALL, "setup"),
     ("uv", "Installation", "uv", "installs and runs the tool", "pip install uv", ALL, "setup"),
-    ("packages", "Installation", "Python packages installed", "the tool's libraries", "make setup (or make offline-install)", ALL, "setup"),
+    ("packages", "Installation", "Python packages installed", "the tool's libraries", "uv sync (offline: see README)", ALL, "setup"),
     ("git", "Installation", "git", "clone the repo and create the feature branch", "install git", ALL, "setup"),
     ("az", "Installation", "Azure CLI", "Entra ID sign-in to Azure DevOps", "install Azure CLI", ALL, "setup"),
     ("dbx_cli", "Installation", "Databricks CLI v0.218+", "all Databricks calls", "install the Databricks CLI", {"dbx"}, "setup"),

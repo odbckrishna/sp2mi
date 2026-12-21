@@ -18,11 +18,15 @@ DevOps repo from service principals / personal accounts to managed identity and 
 
 ## Layout
 - `sp_to_mi/core.py` - discovery, report, conversion, Jobs API validation, payloads, git, ADO variable group. CLI entry.
-- `sp_to_mi/llm.py` - LangChain provider switch (env vars) and prompts. Only masked data goes in.
+- `sp_to_mi/tools.py` - conversion tools (ConversionSession methods) and their LangChain wrappers; `sp2mi-agent` CLI.
+- `sp_to_mi/llm.py` - LangChain provider switch (env vars), review prompts and `run_agent` (tool-calling loop). Only masked data goes in.
 - `app.py` - Streamlit UI. `sp_to_mi/ui.py` - design system (tokens, components). `.streamlit/config.toml` - light/dark base.
-- `sp_to_mi/demo.py` - sample repo/workspace for `make demo` and the tests; screenshots in docs/screenshots come from it.
-- `tests/` - offline tests. Run `make test` after every change.
-- Tooling: uv (`pyproject.toml`, `uv.lock`). `make lock` after changing dependencies (refreshes requirements.txt).
+- `sp_to_mi/demo.py` - sample repo/workspace for `uv run sp2mi-demo` and the tests; screenshots in docs/screenshots come from it.
+- `sp_to_mi/launch.py` - `sp2mi-ui` / `sp2mi-demo` entry points (start Streamlit on app.py, cross-platform).
+- `tests/` - offline tests. Run `uv run pytest` after every change. The agent test needs langchain-core
+  (not in the default env, to keep uv.lock unchanged): `uv run --with langchain-core python -m pytest`.
+- Tooling: uv only (`pyproject.toml`, `uv.lock`), no Makefile; commands are `uv run <script>` from `[project.scripts]`.
+  After changing dependencies: `uv lock` then `uv export --no-hashes --no-dev --no-emit-project -o requirements.txt`.
 
 ## How it connects
 - Managed identity / user sign-in only. Never add service principal secret support (EnvironmentCredential is excluded on purpose).
@@ -40,6 +44,11 @@ DevOps repo from service principals / personal accounts to managed identity and 
 4. Run `databricks bundle validate` in CI on the feature branch.
 
 ## Decisions taken
+- AI never writes or edits code. All conversions go through the deterministic converters in `core.CONVERTERS`
+  (used by `cmd_convert`) exposed as tools in `tools.py`; the agent only picks tools and explains. Keep the
+  rules inside the tools, not the prompt: selection gate, exclusion only narrows, results redacted, no identity
+  values in or out, commit only if allowed + validation + leak guard, no push / variable group.
+  Manual findings get fixed text from `core.MANUAL_PLAYBOOK` (`manual_guidance` tool), never model-written fixes.
 - Bundle YAML: `${var.x}` refs + variables declared in databricks.yml (no defaults).
 - Standalone job JSON: `__TOKEN__` placeholders, substituted on the build agent at deploy time.
 - ADF: emails -> global parameter `notification_group` (value set by ARM override); linked service -> `authentication: MSI`.

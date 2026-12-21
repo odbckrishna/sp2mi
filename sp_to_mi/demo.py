@@ -1,6 +1,6 @@
 """
 Demo mode: explore the whole UI with a built-in sample repo and sample workspace, no Azure needed.
-Run:  make demo   (SP2MI_DEMO=1 streamlit run app.py)
+Run:  uv run sp2mi-demo   (same as SP2MI_DEMO=1 streamlit run app.py)
 Nothing leaves your machine; the "Azure DevOps repo" is a local git repo in a temp folder.
 """
 import json, os, subprocess, tempfile

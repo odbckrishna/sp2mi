@@ -4,7 +4,8 @@ Moves ADF pipelines, CI/CD pipelines and Databricks workflows from service princ
 accounts to **managed identity** and **groups**, on a feature branch, without ever writing a real
 identity, email or secret into the repo.
 
-Works fully without an LLM. AI review is an optional add-on (LangChain), switched on by variables.
+Works fully without an LLM. AI is an optional add-on (LangChain), switched on by variables. The AI never
+writes code: every conversion is done by deterministic tools that the AI agent can only call.
 
 ![Inventory and report](docs/screenshots/03-inventory-report.png)
 
@@ -13,31 +14,113 @@ Works fully without an LLM. AI review is an optional add-on (LangChain), switche
 Install [uv](https://docs.astral.sh/uv/) once (`pip install uv`, or `winget install astral-sh.uv` on Windows), then:
 
 ```bash
-make setup                                    # uv sync: creates .venv from uv.lock (Python 3.11)
-make demo                                     # explore every page with sample data, no Azure needed
-make login HOST=https://adb-xxx.azuredatabricks.net PROFILE=dev   # az login + Databricks CLI profile
-make ui                                       # the real thing, at http://localhost:8501
-make test                                     # offline end-to-end tests
+uv sync                      # creates .venv from uv.lock (Python 3.11)
+uv run sp2mi-demo            # explore every page with sample data, no Azure needed
+az login                     # Azure DevOps sign-in
+databricks auth login --host https://adb-xxx.azuredatabricks.net -p dev   # Databricks CLI profile
+uv run sp2mi-ui              # the real thing, at http://localhost:8501
+uv run pytest                # offline end-to-end tests
 ```
 
-Without make: `uv sync`, `uv run streamlit run app.py`, `uv run sp2mi --help`, `uv run sp2mi-access --help`, `uv run pytest`.
+No Makefile: every command is plain `uv` and works the same in PowerShell, cmd and bash.
+`uv run` keeps `.venv` in step with `uv.lock` before each command, so `uv sync` is only needed once.
+
+`uv run sp2mi` lists every command. `uv run sp2mi demo`, `ui`, `access` and `agent` are the same as the
+`sp2mi-demo`, `sp2mi-ui`, `sp2mi-access` and `sp2mi-agent` commands below.
+
+| Task | Command |
+|---|---|
+| Install / update | `uv sync` (with AI: `uv sync --extra anthropic`) |
+| UI | `uv run sp2mi-ui` (extra args go to Streamlit, e.g. `--server.port 8502`) |
+| UI with sample data | `uv run sp2mi-demo` |
+| Prerequisites check | `uv run sp2mi-access --scope dbx,adf,cicd --org O --project P --repo R --branch main` |
+| Inventory | `uv run sp2mi inventory --org O --project P --repo R --branch main` |
+| Convert | `uv run sp2mi convert ... --selection inventory.csv --identities identities.csv` |
+| Convert with the AI agent | `uv run sp2mi-agent --org O --project P --repo R --branch main --selection inventory.csv` |
+| Tests | `uv run pytest` (agent test too: `uv run --with langchain-core python -m pytest`) |
+| Change dependencies | `uv add <pkg>` / `uv remove <pkg>`, then refresh `requirements.txt` (see Dependencies) |
 
 ### Optional AI
-`make setup EXTRA=anthropic` (or `openai`, `azure`, `ollama`, `databricks`), then set `LLM_PROVIDER`,
+`uv sync --extra anthropic` (or `openai`, `azure`, `ollama`, `databricks`), then set `LLM_PROVIDER`,
 `LLM_MODEL`, `LLM_API_KEY` in `.env` (copy `.env.example`). Switching from Claude to Codex/OpenAI is a
 variable change, no code change.
 
-### Office with no internet
-At home: `make wheels` (downloads every wheel into `./wheels`). Copy the whole folder to the office. There:
+### AI agent: conversions only through tools
+The model doesn't write or edit code. It drives the conversion tools in `sp_to_mi/tools.py`, which call the
+same converters as `sp2mi convert`, so a conversion gives the same result with or without AI.
+
+| Tool | What it does |
+|---|---|
+| `scan_repo`, `list_objects`, `list_identities`, `show_object` | read the production branch (masked) |
+| `preview_conversion`, `show_changes` | dry-run diff of one object / diff of the feature branch so far |
+| `convert_databricks_bundle_job` | bundle YAML: run_as, permissions, SP IDs, emails → `${var.*}` |
+| `convert_databricks_job_json` | job JSON: live version, read-only fields dropped, `__TOKENS__`, payloads |
+| `export_and_convert_workspace_job` | workspace-only job → `databricks/jobs/<name>.json`, then as above |
+| `convert_cicd_pipeline` | pipeline YAML: SP client IDs / emails → `$(VARIABLES)` |
+| `convert_adf_pipeline`, `convert_adf_linked_service` | emails → global parameter; token → MSI |
+| `exclude_identities` | exclude more identities (before converting; never re-includes) |
+| `manual_guidance` | fixed, reviewed steps for MANUAL findings (no AI-written fixes) |
+| `validate_changes` | deploy files, Jobs API 2.2 validation, `bundle validate`, compliance guard |
+| `commit_changes` | commit on the feature branch, only if allowed and every check passes |
+
+The rules are enforced inside the tools, not by the prompt:
+
+- the agent can convert only objects you selected;
+- it sees masked data only, and no tool takes or returns identity values;
+- it commits only when you allow it (`--commit`, or the toggle in the UI);
+- it never pushes or creates the variable group.
 
 ```bash
-make offline-install          # uv venv + install from ./wheels only
-make ui OFFLINE=1             # every target works with OFFLINE=1 (uv run --no-sync)
+uv sync --extra anthropic                                  # once, any AI extra
+uv run sp2mi-agent --list-tools                            # no AI needed
+uv run sp2mi-agent --org O --project P --repo R --branch main --selection inventory.csv \
+    --identities identities.csv [--commit] [--push] "Convert the selected objects and validate them"
+```
+
+In the UI: tick objects in step 4, then **AI review → Convert with the AI agent**.
+
+### Office with no internet
+At home, download every wheel into `./wheels`:
+
+```bash
+uv export --no-hashes --no-dev --no-emit-project -o requirements.txt
+uv run --with pip python -m pip download -d wheels -r requirements.txt hatchling editables pytest
+```
+
+Copy the whole folder to the office, delete any copied `.venv`, then:
+
+```bash
+uv venv
+uv pip install --no-index --find-links wheels -r requirements.txt pytest
+uv pip install --no-index --find-links wheels --no-deps -e .
+```
+
+Then tell `uv run` not to sync or go online, once per shell, and use the same commands as above:
+
+```bash
+export UV_NO_SYNC=1 UV_OFFLINE=1                   # bash
+$env:UV_NO_SYNC = "1"; $env:UV_OFFLINE = "1"       # PowerShell
+uv run sp2mi-ui
 ```
 
 ### Dependencies
-`pyproject.toml` is the source of truth; `uv.lock` pins exact versions. `make lock` re-resolves and
-refreshes `requirements.txt` (used by Databricks Apps and plain pip).
+`pyproject.toml` is the source of truth; `uv.lock` pins exact versions. After changing dependencies,
+re-lock and refresh `requirements.txt` (used by Databricks Apps and plain pip):
+
+```bash
+uv lock
+uv export --no-hashes --no-dev --no-emit-project -o requirements.txt
+```
+
+### Troubleshooting
+- `error: failed to remove file ...\.venv\Scripts\sp2mi-....exe: ... used by another process`: the UI (or
+  another sp2mi command) is still running while `uv run` reinstalls the project after a `pyproject.toml` change.
+  Windows can't replace a running `.exe`. Stop it (Ctrl+C in its terminal), then run `uv sync` once.
+  To keep it running, use `uv run --no-sync ...` meanwhile.
+
+### Clean up
+Outputs are git-ignored: `work/`, `payloads/`, `inventory.csv`, `inventory_report.md`, `identities.csv`,
+`change_log.csv`, `access_request.md`. Delete them by hand when you're done.
 
 ## Pages
 
@@ -47,7 +130,7 @@ refreshes `requirements.txt` (used by Databricks Apps and plain pip).
 | 1 | **Inventory & report** | Scan the production branch you pick (main, develop, ...) and the live workspace. Counts, candidates, backups, workspace-only jobs. |
 | 2 | **Identities (include / exclude)** | Every service principal app ID and email found, masked. Untick to exclude an identity: it stays unchanged in **every** file. |
 | 3 | **Select & convert** | Pick objects, name the feature branch, type the managed identity / groups (hidden), validate and convert. |
-| 4 | **AI review** | Optional: prioritise the inventory, review the change log, draft the PR. |
+| 4 | **AI review** | Optional: prioritise the inventory, review the change log, draft the PR, or let the AI agent convert the objects you ticked using the conversion tools. |
 
 ### 0 · Prerequisites
 Start here, every developer, every time. Only requirements for the scope you pick are mandatory: for
@@ -85,7 +168,7 @@ as `identities.csv` and reuse it from the CLI with `--identities identities.csv`
 ### 4 · AI review
 ![AI review](docs/screenshots/07-ai-review.png)
 
-Screenshots come from `make demo` (sample data). Retake them after UI changes.
+Screenshots come from `uv run sp2mi-demo` (sample data). Retake them after UI changes.
 
 ## Appearance
 
@@ -121,8 +204,15 @@ Pick the Databricks profile in the UI sidebar or with `DATABRICKS_CONFIG_PROFILE
 secrets (`AZURE_CLIENT_SECRET`) are deliberately ignored.
 
 ### Databricks Apps (optional)
-`make deploy-app WS_PATH=/Workspace/... PROFILE=dev` deploys the same UI with `app.yaml`. Databricks
-API calls use the app's own identity. Databricks Apps can't sign in to Azure DevOps with a managed
+Deploys the same UI with `app.yaml`:
+
+```bash
+uv export --no-hashes --no-dev --no-emit-project -o requirements.txt
+databricks sync --exclude-from .gitignore . /Workspace/Shared/apps/sp-to-mi -p dev
+databricks apps deploy sp-to-mi --source-code-path /Workspace/Shared/apps/sp-to-mi -p dev
+```
+
+Databricks API calls use the app's own identity. Databricks Apps can't sign in to Azure DevOps with a managed
 identity today, so use the app for the Prerequisites and report pages and run inventory/convert locally.
 
 ## What convert does

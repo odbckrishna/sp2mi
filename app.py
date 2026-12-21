@@ -1,17 +1,17 @@
 """
 SP to MI conversion - local self-service UI.
-Run:  make ui   (or: uv run streamlit run app.py);  make demo for sample data.
+Run:  uv run sp2mi-ui   (or: uv run streamlit run app.py);  uv run sp2mi-demo for sample data.
 
 Steps: Prerequisites -> Inventory & report -> Identities -> Select & convert -> AI review (optional)
 Secrets typed here live only in this process's memory; they are never saved to disk.
 """
-import argparse, contextlib, io, os
+import argparse, contextlib, io, json, os
 
 import pandas as pd
 import streamlit as st
 import yaml
 
-from sp_to_mi import access, core, llm, ui
+from sp_to_mi import access, core, llm, tools, ui
 
 DEMO = os.getenv("SP2MI_DEMO") == "1"
 if DEMO:
@@ -82,6 +82,9 @@ def gate(where):
     ui.callout("warn", "Prerequisites not met yet", "Run the checks in step 1, or continue at your own risk.")
     return st.checkbox("Continue anyway - I'll sort out access myself", key=f"override_{where}")
 
+
+# Set in step 4, used by the agent in step 5 (typed values stay in this run's memory only).
+picked, fb, typed = [], "feature/mi-migration", {}
 
 # Tab labels must stay constant (a changed label resets the selected tab); progress is shown in the header.
 t_pre, t_inv, t_ids, t_conv, t_ai = st.tabs(["1  Prerequisites", "2  Inventory", "3  Identities", "4  Convert",
@@ -259,6 +262,7 @@ with t_conv:
         mi = c1.text_input("Managed identity app ID", type="password")
         ng = c2.text_input("Notification group email", type="password")
         ag = c3.text_input("Databricks access group", type="password")
+        typed = {k: v for k, v in dict(MI_APPLICATION_ID=mi, NOTIFICATION_GROUP=ng, DBX_ACCESS_GROUP=ag).items() if v}
         c4, c5, c6 = st.columns([1, 1, 1])
         create_vg = c4.toggle("Store values in a secret ADO variable group")
         vg = c5.text_input("Variable group", "dbx-managed-identity", disabled=not create_vg)
@@ -313,6 +317,45 @@ with t_ai:
             st.markdown(llm.run("review_report", report=SS.report, inventory=open(P("inventory.csv")).read()[:20000]))
         if c2.button("Review changes & draft PR", disabled=not SS.get("changes")):
             st.markdown(llm.run("review_changes", changes=SS.changes[:20000]))
+
+        ui.section("Convert with the AI agent", "The model only calls the conversion tools - the same code as step 4 - "
+                   "and never writes code itself. It can convert only what you ticked in step 4, sees masked data "
+                   f"only, and never pushes. {len(tools.TOOL_NAMES)} tools: " + ", ".join(tools.TOOL_NAMES) + ".")
+        instruction = st.text_area("Instruction", tools.DEFAULT_INSTRUCTION, height=80)
+        allow_commit = st.toggle("Let the agent commit on the feature branch (only after validation passes)")
+        st.caption(f"{len(picked)} object(s) ticked in step 4 · feature branch {fb}")
+        ok_agent = gate("agent")
+        if st.button("Run agent", type="primary", disabled=not (ok_agent and picked)):
+            session = tools.ConversionSession(
+                org, project, repo, branch, selected=picked, feature_branch=fb, databricks_host=host or None,
+                workdir=P(f"work/agent-{pd.Timestamp.now():%Y%m%d-%H%M%S}"), payload_dir=P("payloads"),
+                allowed_keys=SS.get("allowed_keys"), values=typed, allow_commit=allow_commit,
+                change_log=P("change_log.csv"))
+            with st.status("Agent working...", expanded=True) as status:
+                try:
+                    answer, steps = llm.run_agent(session, instruction, on_step=lambda s: status.write(
+                        f"`{s['tool']}` " + ("- refused / failed" if '"error"' in s["result"][:20] else "")))
+                    err = None
+                except Exception as e:  # noqa: BLE001 - show any failure in the UI
+                    answer, steps, err = "", [], tools.redact(f"{type(e).__name__}: {e}")
+                status.update(label="Agent finished" if not err else "Agent failed", state="error" if err else "complete")
+            SS.agent = dict(answer=answer, steps=steps, err=err, dest=session.dest, feature=session.feature,
+                            committed=session.committed)
+            if session.committed:
+                SS.changes = open(P("change_log.csv")).read()
+        ag_run = SS.get("agent")
+        if ag_run:
+            if ag_run["err"]:
+                ui.callout("bad", "Agent stopped", ag_run["err"])
+            else:
+                ui.callout("ok" if ag_run["committed"] else "info",
+                           f"Committed on {ag_run['feature']}" if ag_run["committed"] else "Not committed",
+                           f"Working copy: {ag_run['dest']}. Review it, then push and raise a pull request.")
+                st.markdown(ag_run["answer"])
+            with st.expander(f"Tool calls ({len(ag_run['steps'])})"):
+                for i, s in enumerate(ag_run["steps"], 1):
+                    st.markdown(f"**{i}. `{s['tool']}`** `{json.dumps(s['args'])}`")
+                    st.code(s["result"], language="json")
 
 # ---------------------------------------------------------------- header content
 pre_ok = SS.get("pre_ready")

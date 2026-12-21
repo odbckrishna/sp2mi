@@ -733,72 +733,171 @@ def ws_get_job(host, job_id):
     return d
 
 
-def convert_item(root, item, ctx):
-    """ctx: dict(host, ws, payload_dir, errors)."""
-    kind_id, _, rest = item["id"].partition(":")
-    log = []
-    if kind_id == "WORKSPACE_ONLY":   # export the live job into the repo, then treat it as a JSON job
-        rel = f"databricks/jobs/{re.sub(r'[^A-Za-z0-9_-]+', '_', item['name']).strip('_')}.json"
-        Path(root, rel).parent.mkdir(parents=True, exist_ok=True)
-        Path(root, rel).write_text(json.dumps(ws_get_job(ctx["host"], int(rest)), indent=2))
-        log.append(f"exported live job {rest} from workspace into repo")
-        kind_id, rest, item = "DBX_JOB_JSON", rel, {**item, "file": rel}
-    path = Path(root, rest.split("#")[0])
-    text = path.read_text(encoding="utf-8")
-    if kind_id == "DBX_BUNDLE_JOB":
-        key = rest.split("#")[1]
-        lines = text.splitlines(keepends=True)
-        s, e = yaml_job_blocks(lines)[key]
-        blk, l2 = rewrite_text("".join(lines[s:e]), "bundle")
-        log += l2
-        text = "".join(lines[:s]) + blk + "".join(lines[e:])
-        path.write_text(text, encoding="utf-8")
-        parsed = bundle_job_dict(path, key)
-        if parsed:
-            ctx["errors"] += validate_job(*parsed, item["name"])
-            log.append("validated against Jobs API schema")
-        else:
-            log.append("bundle not schema-checked (install PyYAML); run 'databricks bundle validate' in CI")
-        return [(item["file"], item["name"], l) for l in log]
-    elif kind_id == "DBX_JOB_JSON":
-        d = json.loads(text)
-        live = ctx["ws"].get(item["name"]) if ctx["ws"] else None
-        if live and "exported" not in " ".join(log):
-            d = ws_get_job(ctx["host"], live["job_id"])
-            log.append(f"took current workspace version (job {live['job_id']}) instead of repo copy")
-        job_id = d.get("job_id") or (live or {}).get("job_id")
-        s, acl, notes = clean_job(d)
-        log += notes
-        s, acl, l2 = convert_settings(s, acl)
-        log += l2
-        ctx["errors"] += validate_job(s, acl, item["name"])
-        # Repo file = create-style payload (settings + access_control_list), no read-only fields
-        text = json.dumps({**s, **({"access_control_list": acl} if acl else {})}, indent=2) + "\n"
-        # Ready-to-use API payloads (variable tokens, no real values) written OUTSIDE the repo
-        base = Path(ctx["payload_dir"], path.stem); base.parent.mkdir(parents=True, exist_ok=True)
-        if job_id:
-            Path(f"{base}.reset.json").write_text(json.dumps({"job_id": job_id, "new_settings": s}, indent=2))
-        Path(f"{base}.create.json").write_text(json.dumps({**s, "access_control_list": acl}, indent=2))
-        if acl:
-            Path(f"{base}.permissions.json").write_text(json.dumps({"access_control_list": acl}, indent=2))
-        log.append("validated against Jobs API 2.2 schema; payloads prepared")
-    elif kind_id == "CI_PIPELINE":
-        text, log = rewrite_text(text, "pipeline")
-    elif kind_id == "ADF_PIPELINE":
-        text, n = EMAIL_SUB_RE.subn(lambda m: ref("adf", "notification_group") if allowed(m.group(0)) else m.group(0), text)
-        if n: log.append(f"{n} email(s) -> ADF global parameter notification_group")
-    elif kind_id == "ADF_LINKED_SERVICE":
-        d = json.loads(text); tp = d["properties"]["typeProperties"]
-        if tp.get("authentication") == "MSI" or tp.get("credential"):
-            log.append("already managed identity")
-        elif not tp.get("workspaceResourceId"):
-            log.append("MANUAL: needs workspaceResourceId before switching to MSI")
-        else:
-            tp.pop("accessToken", None); tp["authentication"] = "MSI"
-            text = json.dumps(d, indent=4) + "\n"
-            log.append("token auth -> ADF managed identity (MSI); grant ADF identity access in Databricks")
+# One deterministic converter per object type. Each takes (root, item, ctx) with
+# ctx = dict(host, ws, payload_dir, errors), edits the file in place and returns its change log lines.
+# Used by cmd_convert (CLI/UI) and by the LangChain tools in tools.py - the only code that changes files.
+def item_path(root, item):
+    return Path(root, item["id"].partition(":")[2].split("#")[0])
+
+
+def export_workspace_job(root, item, ctx):
+    """Workspace-only job -> databricks/jobs/<name>.json in the repo. Returns (JSON job item, log)."""
+    job_id = item["id"].partition(":")[2]
+    rel = f"databricks/jobs/{re.sub(r'[^A-Za-z0-9_-]+', '_', item['name']).strip('_')}.json"
+    Path(root, rel).parent.mkdir(parents=True, exist_ok=True)
+    Path(root, rel).write_text(json.dumps(ws_get_job(ctx["host"], int(job_id)), indent=2))
+    return ({**item, "id": f"DBX_JOB_JSON:{rel}", "file": rel, "exported": True},
+            [f"exported live job {job_id} from workspace into repo"])
+
+
+def convert_bundle_job(root, item, ctx):
+    """Databricks bundle job (YAML): run_as / permissions / SP IDs / emails -> ${var.*} references."""
+    key = item["id"].partition("#")[2]
+    path = item_path(root, item)
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    s, e = yaml_job_blocks(lines)[key]
+    blk, log = rewrite_text("".join(lines[s:e]), "bundle")
+    path.write_text("".join(lines[:s]) + blk + "".join(lines[e:]), encoding="utf-8")
+    parsed = bundle_job_dict(path, key)
+    if parsed:
+        ctx["errors"] += validate_job(*parsed, item["name"])
+        log.append("validated against Jobs API schema")
+    else:
+        log.append("bundle not schema-checked (install PyYAML); run 'databricks bundle validate' in CI")
+    return log
+
+
+def convert_job_json(root, item, ctx):
+    """Standalone job JSON: live workspace version if any, read-only fields dropped, identities -> __TOKENS__,
+    Jobs API 2.2 validation, and reset/create/permissions payloads written outside the repo."""
+    path, log = item_path(root, item), []
+    d = json.loads(path.read_text(encoding="utf-8"))
+    live = None if item.get("exported") else (ctx["ws"] or {}).get(item["name"])
+    if live:
+        d = ws_get_job(ctx["host"], live["job_id"])
+        log.append(f"took current workspace version (job {live['job_id']}) instead of repo copy")
+    job_id = d.get("job_id") or (live or {}).get("job_id")
+    s, acl, notes = clean_job(d)
+    log += notes
+    s, acl, l2 = convert_settings(s, acl)
+    log += l2
+    ctx["errors"] += validate_job(s, acl, item["name"])
+    # Repo file = create-style payload (settings + access_control_list), no read-only fields
+    path.write_text(json.dumps({**s, **({"access_control_list": acl} if acl else {})}, indent=2) + "\n", encoding="utf-8")
+    # Ready-to-use API payloads (variable tokens, no real values) written OUTSIDE the repo
+    base = Path(ctx["payload_dir"], path.stem); base.parent.mkdir(parents=True, exist_ok=True)
+    if job_id:
+        Path(f"{base}.reset.json").write_text(json.dumps({"job_id": job_id, "new_settings": s}, indent=2))
+    Path(f"{base}.create.json").write_text(json.dumps({**s, "access_control_list": acl}, indent=2))
+    if acl:
+        Path(f"{base}.permissions.json").write_text(json.dumps({"access_control_list": acl}, indent=2))
+    log.append("validated against Jobs API 2.2 schema; payloads prepared")
+    return log
+
+
+def convert_ci_pipeline(root, item, ctx):
+    """Azure DevOps pipeline YAML: SP client IDs -> $(MI_APPLICATION_ID), emails -> $(NOTIFICATION_GROUP)."""
+    path = item_path(root, item)
+    text, log = rewrite_text(path.read_text(encoding="utf-8"), "pipeline")
     path.write_text(text, encoding="utf-8")
+    return log
+
+
+def convert_adf_pipeline(root, item, ctx):
+    """ADF pipeline: hardcoded emails -> global parameter notification_group."""
+    path = item_path(root, item)
+    text, n = EMAIL_SUB_RE.subn(lambda m: ref("adf", "notification_group") if allowed(m.group(0)) else m.group(0),
+                                path.read_text(encoding="utf-8"))
+    path.write_text(text, encoding="utf-8")
+    return [f"{n} email(s) -> ADF global parameter notification_group"] if n else []
+
+
+def convert_adf_linked_service(root, item, ctx):
+    """ADF Databricks linked service: access token -> authentication MSI (needs workspaceResourceId)."""
+    path = item_path(root, item)
+    d = json.loads(path.read_text(encoding="utf-8")); tp = d["properties"]["typeProperties"]
+    if tp.get("authentication") == "MSI" or tp.get("credential"):
+        return ["already managed identity"]
+    if not tp.get("workspaceResourceId"):
+        return ["MANUAL: needs workspaceResourceId before switching to MSI"]
+    tp.pop("accessToken", None); tp["authentication"] = "MSI"
+    path.write_text(json.dumps(d, indent=4) + "\n", encoding="utf-8")
+    return ["token auth -> ADF managed identity (MSI); grant ADF identity access in Databricks"]
+
+
+CONVERTERS = {
+    "DBX_BUNDLE_JOB": convert_bundle_job,
+    "DBX_JOB_JSON": convert_job_json,
+    "CI_PIPELINE": convert_ci_pipeline,
+    "ADF_PIPELINE": convert_adf_pipeline,
+    "ADF_LINKED_SERVICE": convert_adf_linked_service,
+}
+
+
+def convert_item(root, item, ctx):
+    """Convert one selected object with the converter for its type. Returns [(file, object, change)]."""
+    log = []
+    if item["id"].startswith("WORKSPACE_ONLY:"):   # export the live job into the repo, then treat it as a JSON job
+        item, log = export_workspace_job(root, item, ctx)
+    log += CONVERTERS[item["id"].partition(":")[0]](root, item, ctx)
     return [(item["file"], item["name"], l) for l in log] or [(item["file"], item["name"], "nothing to change")]
+
+
+def validate_converted(root, items):
+    """Re-check converted Databricks jobs from the files on disk (Jobs API 2.2). Returns errors."""
+    errors = []
+    for it in items:
+        kind, path = it["id"].partition(":")[0], item_path(root, it)
+        if kind == "DBX_BUNDLE_JOB":
+            parsed = bundle_job_dict(path, it["id"].partition("#")[2])
+            errors += validate_job(*parsed, it["name"]) if parsed else []
+        elif kind == "DBX_JOB_JSON":
+            errors += validate_job(*clean_job(json.loads(path.read_text(encoding="utf-8")))[:2], it["name"])
+    return errors
+
+
+def find_leaks(root, values):
+    """Compliance guard: files under root that contain any entered identity value (paths only, never values)."""
+    vals = [v for v in (values or {}).values() if v]
+    if not vals or not Path(root).exists():
+        return []
+    return [str(p.relative_to(root)) for p in Path(root).rglob("*")
+            if ".git" not in p.parts and p.is_file() and any(v in p.read_text(encoding="utf-8", errors="ignore") for v in vals)]
+
+
+# Fixed, reviewed steps for findings that are never changed automatically. Shown by the CLI/UI and returned
+# by the manual_guidance tool, so no model ever writes these fixes.
+MANUAL_PLAYBOOK = [
+    (USER_PATH_RE, "Code in a personal /Users/<email>/ folder",
+     "Not rewritten automatically: the job breaks if the new path doesn't exist yet. Move the notebook/file to "
+     "/Workspace/Shared/... or a Git folder, update the task's notebook_path / python_file, then convert again."),
+    (re.compile(r"fs\.azure\.account\.oauth2", re.I), "Spark OAuth settings with a service principal",
+     "Remove the fs.azure.account.oauth2.* keys from spark_conf / code. Create a Unity Catalog storage credential "
+     "backed by an Access Connector (managed identity) and an external location for the storage path; grant "
+     "READ FILES / WRITE FILES to the access group."),
+    (re.compile(r"dapi[0-9a-f]{32}", re.I), "Databricks personal access token in code",
+     "Delete it from the code and revoke it (User Settings > Developer > Access tokens). Use the managed "
+     "identity instead (OAuth / Databricks CLI profile; ADF linked service with MSI)."),
+    (re.compile(r"client[_-]?secret|ARM_CLIENT_SECRET|AZURE_CLIENT_SECRET|servicePrincipalKey", re.I),
+     "Service principal secret",
+     "Remove it. Azure DevOps: use a workload identity federation service connection. Databricks: the managed "
+     "identity. After cutover delete the secret from Key Vault and the app registration."),
+    (re.compile(r"azureSubscription|connectedServiceName"), "Azure DevOps service connection",
+     "Convert it to workload identity federation: Project settings > Service connections > the connection > "
+     "Convert. No pipeline change needed."),
+]
+ADF_LS_NO_RESOURCE = ("ADF linked service without workspaceResourceId",
+                      "Add typeProperties.workspaceResourceId (the Databricks workspace's Azure resource ID), give the "
+                      "ADF managed identity Contributor on the workspace, then convert the linked service again.")
+
+
+def manual_guidance(text, item_type=""):
+    """[(finding, steps)] for manual items in this object's text."""
+    out = [(title, steps) for rx, title, steps in MANUAL_PLAYBOOK if rx.search(text)]
+    if item_type.startswith("ADF Databricks linked") and "workspaceResourceId" not in text \
+            and '"MSI"' not in text and '"credential"' not in text:
+        out.append(ADF_LS_NO_RESOURCE)
+    return out
 
 
 BUNDLE_VAR_DECL = "".join(f"  {v}:\n    description: {lbl} (secret, set from ADO variable group)\n"
@@ -927,6 +1026,17 @@ def create_variable_group(org, project, name, values):
     print(f"Created secret variable group '{name}'.")
 
 
+def workspace_only_items(items, ws):
+    """Live workspace jobs with no matching object in the repo (convertible by exporting them first)."""
+    if ws is None:
+        return []
+    repo_names = {i["name"] for i in items}
+    return [dict(id=f"WORKSPACE_ONLY:{w['job_id']}", type="Databricks workflow (workspace only)",
+                 name=n_, file="", iss=["runs as a person"] if "@" in w["run_as"] else [], status_hint="not in repo")
+            for n_, w in ws.items()
+            if not any(n_ == r or n_.endswith(" " + r) or n_.endswith("]" + r) for r in repo_names)]
+
+
 def cmd_convert(a):
     global ALLOWED
     dest = os.path.join(a.workdir, a.repo)
@@ -937,13 +1047,7 @@ def cmd_convert(a):
     items = discover(dest)
     host = (a.databricks_host or default_dbx_host() or "").rstrip("/") or None
     ws = workspace_jobs(host) if host else None
-    if ws is not None:
-        repo_names = {i["name"] for i in items}
-        for n_, w in ws.items():
-            if not any(n_ == r or n_.endswith(" " + r) or n_.endswith("]" + r) for r in repo_names):
-                items.append(dict(id=f"WORKSPACE_ONLY:{w['job_id']}", type="Databricks workflow (workspace only)",
-                                  name=n_, file="", iss=["runs as a person"] if "@" in w["run_as"] else [],
-                                  status_hint="not in repo"))
+    items += workspace_only_items(items, ws)
     for i, it in enumerate(items, 1):
         it.update(no=i, identity_issues="; ".join(it["iss"]) or "none")
 
@@ -1002,9 +1106,9 @@ def cmd_convert(a):
         for e in ctx["errors"]: print("  -", e)
         sys.exit(1)
 
-    for p in Path(dest).rglob("*"):   # compliance guard
-        if ".git" not in p.parts and p.is_file() and any(v in p.read_text(encoding="utf-8", errors="ignore") for v in values.values()):
-            sys.exit(f"ABORT: an entered value was found in {p.relative_to(dest)}; nothing committed.")
+    leaks = find_leaks(dest, values) + find_leaks(a.payload_dir, values)   # compliance guard
+    if leaks:
+        sys.exit(f"ABORT: an entered value was found in {leaks[0]}; nothing committed.")
 
     commit(dest, f"SP to MI conversion for {len(chosen)} selected object(s)")
     with open(a.out, "w", newline="") as f:
@@ -1023,11 +1127,36 @@ def cmd_convert(a):
     return dict(feature=feature, dest=dest, log=log, chosen=chosen)
 
 
+# sp2mi <command> forwards these to the other entry points, so one name covers everything.
+FORWARD = {  # command: (module, function, help)
+    "demo": ("sp_to_mi.launch", "demo", "start the UI with sample data, no Azure needed"),
+    "ui": ("sp_to_mi.launch", "ui", "start the UI at http://localhost:8501"),
+    "access": ("sp_to_mi.access", "main", "check prerequisites: installation, sign-ins, access"),
+    "agent": ("sp_to_mi.tools", "main", "AI agent that only calls the conversion tools (needs an AI extra)"),
+}
+
+
 def main():
-    ap = argparse.ArgumentParser()
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    argv = sys.argv[1:]
+    if argv and argv[0] in FORWARD:
+        import importlib
+        mod, fn, _ = FORWARD[argv[0]]
+        try:
+            target = getattr(importlib.import_module(mod), fn)
+        except ImportError:   # e.g. the copy of this file in the skill folder
+            sys.exit(f"'{argv[0]}' needs the sp2mi project: uv run sp2mi {argv[0]}")
+        sys.argv = [f"sp2mi {argv[0]}"] + argv[1:]
+        return target()
+    ap = argparse.ArgumentParser(prog="sp2mi", description="SP to MI conversion. Add --help after a command "
+                                 "for its options, e.g. uv run sp2mi inventory --help")
+    sub = ap.add_subparsers(dest="cmd", title="commands", metavar="<command>")
+    for name in ("demo", "ui", "access"):
+        sub.add_parser(name, help=FORWARD[name][2], add_help=False)
+    sub.add_parser("inventory", help="scan the production branch (+ workspace), write inventory.csv and the report")
+    sub.add_parser("convert", help="convert the selected objects on a feature branch")
+    sub.add_parser("agent", help=FORWARD["agent"][2], add_help=False)
     for name in ("inventory", "convert"):
-        s = sub.add_parser(name)
+        s = sub.choices[name]
         s.add_argument("--org", required=True); s.add_argument("--project", required=True)
         s.add_argument("--repo", required=True)
         s.add_argument("--branch", required=True, help="Production branch to start from (main, develop, ...)")
@@ -1049,6 +1178,9 @@ def main():
     cv.add_argument("--no-values", action="store_true",
                     help="Unattended run: identity values not needed (code only gets variable references)")
     a = ap.parse_args()
+    if not a.cmd:   # plain `uv run sp2mi`: show what it can do instead of an error
+        ap.print_help()
+        return
     cmd_inventory(a) if a.cmd == "inventory" else cmd_convert(a)
 
 

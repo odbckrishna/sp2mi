@@ -23,8 +23,12 @@ ollama = ["langchain-core>=0.3", "langchain-ollama>=0.2"]
 databricks = ["langchain-core>=0.3", "databricks-langchain>=0.4"]
 
 [project.scripts]
+# Everything runs with `uv run <name>`; there is no Makefile.
 sp2mi = "sp_to_mi.core:main"          # sp2mi inventory ... / sp2mi convert ...
 sp2mi-access = "sp_to_mi.access:main" # access needed + live check
+sp2mi-ui = "sp_to_mi.launch:ui"       # Streamlit UI
+sp2mi-demo = "sp_to_mi.launch:demo"   # Streamlit UI with sample data, no Azure needed
+sp2mi-agent = "sp_to_mi.tools:main"   # AI agent that only calls the conversion tools (needs an AI extra)
 
 [dependency-groups]
 dev = ["pytest>=8"]
