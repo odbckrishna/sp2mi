@@ -1,0 +1,9 @@
+.env
+.venv/
+work/
+payloads/
+wheels/
+inventory.csv
+inventory_report.md
+change_log.csv
+__pycache__/

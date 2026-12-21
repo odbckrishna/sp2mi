@@ -1,0 +1,23 @@
+# Databricks Apps deployment for SP to MI conversion.
+# Deploy:  databricks apps deploy sp-to-mi --source-code-path /Workspace/Users/<you>/sp-to-mi
+#   (or: databricks sync . /Workspace/Users/<you>/sp-to-mi  then deploy)
+command: ["streamlit", "run", "app.py"]
+
+env:
+  - name: SP2MI_REPO_MODE        # REST API only; no git CLI needed inside the app
+    value: rest
+  - name: SP2MI_DATA_DIR
+    value: /tmp/sp2mi
+
+  # Databricks API calls use the app's own identity automatically (no settings needed).
+  # Give the app's service principal CAN_VIEW on the jobs to inventory, CAN_MANAGE to apply later.
+
+  # Azure DevOps: managed identity only, no service principal secrets (the tool ignores AZURE_CLIENT_SECRET).
+  # Databricks Apps cannot sign in to Azure DevOps with a managed identity today, so inside the app use
+  # the Access and report pages; run inventory + convert locally (Databricks CLI + az login).
+
+  # Optional AI. "databricks" uses a model serving endpoint with the app's identity (no API key).
+  - name: LLM_PROVIDER
+    value: none
+  # - name: LLM_MODEL
+  #   value: databricks-claude-sonnet-4   # your serving endpoint name

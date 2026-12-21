@@ -1,0 +1,18 @@
+# SP to MI conversion - settings. No secrets in this file (keys go in .env, identities are typed in the UI).
+azure_devops:
+  org: ""            # e.g. contoso
+  project: ""        # e.g. DataPlatform
+  repo: ""           # e.g. adf-databricks
+  branch: main       # production branch for this project: main, develop, ...
+databricks:
+  profile: ""        # Databricks CLI profile from: databricks auth login --host <url> -p <name>
+  host: ""           # e.g. https://adb-1234567890.12.azuredatabricks.net (optional, for live comparison)
+variable_group: dbx-managed-identity
+ui:
+  title: SP to MI conversion
+  theme: ""          # azure | databricks | slate | neutral; empty = databricks in Databricks Apps, azure locally
+llm:
+  provider: none     # none | databricks | anthropic | openai | azure_openai | ollama
+  model: ""          # e.g. claude-opus-5-5, gpt-5-codex, <azure deployment>, llama3
+  endpoint: ""       # Azure OpenAI endpoint or Ollama URL
+  temperature: 0

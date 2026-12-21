@@ -1,0 +1,7 @@
+azure-identity>=1.17
+requests>=2.31
+PyYAML>=6.0
+streamlit>=1.38
+pandas>=2.0
+python-dotenv>=1.0
+databricks-sdk>=0.40
